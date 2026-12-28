@@ -38,6 +38,28 @@ WireGuard over UDP plus a minimal outbound TCP/IP stack inside the tunnel.
 ./build.sh test_pool_rotate
 ```
 
+## Releases (CD)
+
+GitHub Actions CD (`.github/workflows/warp-c-cd.yml`) publishes binaries on
+every `v*.*.*` tag push (e.g. `v0.1.0`). The vendored BoringSSL static libs are
+AArch64-only, so both targets are ARM64:
+
+- `warp-c-<version>-linux-arm64.tar.gz` — GNU/Linux ARM64 (glibc), built natively
+  on an ARM runner. Does **not** run on Android/Termux (different libc/interp).
+- `warp-c-<version>-android-arm64.tar.gz` — Android/Termux ARM64 (bionic),
+  cross-compiled with the Android NDK; bundles `libc++_shared.so` alongside
+  the binary.
+
+Each tarball ships with a `.sha256` file. To cut a release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Manual `workflow_dispatch` runs build both targets and upload them as workflow
+artifacts only — nothing is published.
+
 ## Usage
 
 ```sh

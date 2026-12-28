@@ -6,10 +6,14 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Vendored BoringSSL static libs are AArch64-only, so this must run on an
+    # ARM runner (ubuntu-latest is x86_64 and cannot link them).
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y clang python3
       - name: Build warp-c
         run: ./build.sh
+      - name: Smoke test
+        run: ./warp-c --help | grep -q '^usage:'
