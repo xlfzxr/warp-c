@@ -43,7 +43,17 @@ build_obj() {
 
 link_bin() {
   local out="$1"; shift
-  "$CXX" -O2 "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" -lpthread -lm -o "$out"
+  # NDK/Android bionic folds pthread into libc and its sysroot ships no
+  # libpthread.so at all (ld.lld: unable to find library -lpthread), so drop
+  # the flag for NDK cross compilers. Termux's native clang sysroot does
+  # provide the stub, hence the compiler-name check. -lm stays: bionic still
+  # ships libm.so per API level.
+  local pthread_lib="-lpthread"
+  case "$(basename "$CC")$(basename "$CXX")" in
+    *android*) pthread_lib="" ;;
+  esac
+  # shellcheck disable=SC2086 # pthread_lib intentionally unquoted (may be empty)
+  "$CXX" -O2 "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" $pthread_lib -lm -o "$out"
 }
 
 CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/api.c"
