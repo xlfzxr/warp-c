@@ -41,14 +41,19 @@ WireGuard over UDP plus a minimal outbound TCP/IP stack inside the tunnel.
 ## Releases (CD)
 
 GitHub Actions CD (`.github/workflows/warp-c-cd.yml`) publishes binaries on
-every `v*.*.*` tag push (e.g. `v0.1.0`). The vendored BoringSSL static libs are
-AArch64-only, so both targets are ARM64:
+every `v*.*.*` tag push (e.g. `v0.1.0`). There is a single target:
 
-- `warp-c-<version>-linux-arm64.tar.gz` — GNU/Linux ARM64 (glibc), built natively
-  on an ARM runner. Does **not** run on Android/Termux (different libc/interp).
 - `warp-c-<version>-android-arm64.tar.gz` — Android/Termux ARM64 (bionic),
   cross-compiled with the Android NDK; bundles `libc++_shared.so` alongside
   the binary.
+
+No Linux build exists: the vendored BoringSSL static libs are Android bionic
+ABI (they reference bionic-only `__errno` and `std::__ndk1::*` symbols), so
+they cannot link a glibc Linux binary on any runner — that would require
+rebuilding BoringSSL from its (patched) source, which is not vendored. CI
+(`.github/workflows/warp-c-ci.yml`) therefore cross-compiles the same
+Android target and verifies the ELF (AArch64, `/system/bin/linker64`) instead
+of running it, since an Android binary cannot execute on the Ubuntu host.
 
 Each tarball ships with a `.sha256` file. To cut a release:
 
@@ -57,8 +62,8 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Manual `workflow_dispatch` runs build both targets and upload them as workflow
-artifacts only — nothing is published.
+Manual `workflow_dispatch` runs build the Android target and upload it as a
+workflow artifact only — nothing is published.
 
 ## Usage
 

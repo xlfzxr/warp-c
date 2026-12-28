@@ -1,0 +1,45 @@
+name: Setup Android NDK
+description: >-
+  Download and unzip the Android NDK directly from dl.google.com (no
+  sdkmanager, so no license prompts), then expose ANDROID_NDK_HOME, CC and CXX
+  for an API-24 AArch64 Android cross-build via $GITHUB_ENV.
+
+inputs:
+  version:
+    description: NDK release suffix, e.g. r27c (android-ndk-<version>-linux.zip)
+    required: false
+    default: r27c
+
+runs:
+  using: composite
+  steps:
+    - name: Download Android NDK ${{ inputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        URL="https://dl.google.com/android/repository/android-ndk-${{ inputs.version }}-linux.zip"
+        DEST="$RUNNER_TEMP/android-ndk-${{ inputs.version }}-linux.zip"
+        if [ ! -f "$DEST" ]; then
+          curl -fL --retry 3 -o "$DEST" "$URL"
+        fi
+        ls -lh "$DEST"
+
+    - name: Unzip Android NDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        NDK_HOME="$RUNNER_TEMP/android-ndk-${{ inputs.version }}"
+        if [ ! -x "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" ]; then
+          unzip -q "$RUNNER_TEMP/android-ndk-${{ inputs.version }}-linux.zip" -d "$RUNNER_TEMP"
+        fi
+        TC="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        test -x "$TC/aarch64-linux-android24-clang"
+        test -x "$TC/aarch64-linux-android24-clang++"
+        {
+          echo "ANDROID_NDK_HOME=$NDK_HOME"
+          echo "ANDROID_NDK_ROOT=$NDK_HOME"
+          echo "CC=$TC/aarch64-linux-android24-clang"
+          echo "CXX=$TC/aarch64-linux-android24-clang++"
+        } >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_HOME=$NDK_HOME"
+        "$TC/aarch64-linux-android24-clang" --version

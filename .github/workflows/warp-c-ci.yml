@@ -1,19 +1,46 @@
 name: warp-c CI
 
+# The vendored BoringSSL static libs are Android bionic ABI (AArch64 + bionic
+# libc + NDK libc++; undefined __errno / std::__ndk1::__sort when linked
+# against glibc), so CI cross-compiles the Android/Termux target on an x86_64
+# runner. An Android binary cannot run on the Ubuntu host, so there is no
+# --help smoke test here — correctness is checked by ELF inspection instead.
+
 on:
   push:
   pull_request:
 
+concurrency:
+  group: warp-c-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  build:
-    # Vendored BoringSSL static libs are AArch64-only, so this must run on an
-    # ARM runner (ubuntu-latest is x86_64 and cannot link them).
-    runs-on: ubuntu-24.04-arm
+  build-android-arm64:
+    name: Build (android-arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y clang python3
+
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y python3 file binutils unzip
+
+      - name: Setup Android NDK
+        uses: ./.github/actions/setup-ndk
+        with:
+          version: r27c
+
       - name: Build warp-c
         run: ./build.sh
-      - name: Smoke test
-        run: ./warp-c --help | grep -q '^usage:'
+
+      - name: Verify AArch64 Android binary
+        run: |
+          set -euo pipefail
+          file warp-c
+          file warp-c | grep -qi 'ARM aarch64'
+          readelf -h warp-c | grep -q 'Machine:.*AArch64'
+          readelf -l warp-c | grep -q '/system/bin/linker64'
+          readelf -d warp-c | grep -q 'libc++_shared.so'

@@ -1,11 +1,16 @@
 name: warp-c CD
 
-# CD for warp-c. Vendored BoringSSL (vendor/boringssl/lib/*.a) is AArch64-only,
-# so both targets are ARM64:
-#   - linux-arm64:   native build on an ARM GitHub runner (glibc)
-#   - android-arm64: cross-compile with the Android NDK (Termux/Android, bionic)
+# CD for warp-c. Single target: android-arm64.
 #
-# Publishing a tag like v0.1.0 builds both targets and attaches the tarballs
+# Why not linux-arm64? The vendored BoringSSL static libs
+# (vendor/boringssl/lib/*.a) are Android bionic ABI, not just AArch64: they
+# reference bionic-only symbols (__errno) and NDK libc++-namespaced symbols
+# (std::__ndk1::__sort), so they can never link a glibc Linux binary on any
+# runner. Rebuilding them for glibc would need the patched BoringSSL source,
+# which is not vendored. So warp-c ships Android/Termux ARM64 only,
+# cross-compiled with the Android NDK on an x86_64 runner.
+#
+# Publishing a tag like v0.1.0 builds the target and attaches the tarball
 # (plus .sha256) to a GitHub Release. Manual dispatch only uploads workflow
 # artifacts and publishes nothing.
 
@@ -24,17 +29,9 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.runs-on }}
+    name: Build (android-arm64)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-arm64
-            runs-on: ubuntu-24.04-arm
-          - target: android-arm64
-            runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -46,55 +43,39 @@ jobs:
             echo "VERSION=manual-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           fi
 
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y clang python3 file binutils
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y python3 file binutils unzip
 
-      - name: Setup Android NDK (android-arm64 only)
-        if: matrix.target == 'android-arm64'
-        uses: android-actions/setup-android@v3
+      - name: Setup Android NDK
+        uses: ./.github/actions/setup-ndk
         with:
-          packages: ndk;26.3.11579265
+          version: r27c
 
       - name: Build warp-c
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          if [ "$TARGET" = "android-arm64" ]; then
-            SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-            NDK="$SDK/ndk/26.3.11579265"
-            TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-            export CC="$TC/aarch64-linux-android24-clang"
-            export CXX="$TC/aarch64-linux-android24-clang++"
-            echo "NDK=$NDK"
-            "$CC" --version
-          fi
+          echo "CC=$CC"
+          echo "CXX=$CXX"
+          "$CC" --version
           ./build.sh
 
-      - name: Smoke test (linux-arm64, native)
-        if: matrix.target == 'linux-arm64'
-        run: ./warp-c --help | grep -q '^usage:'
-
-      - name: Verify AArch64 binary
+      - name: Verify AArch64 Android binary
         run: |
           set -euo pipefail
           file warp-c
           file warp-c | grep -qi 'ARM aarch64'
-          readelf -h warp-c | grep -i 'Machine:'
+          readelf -h warp-c | grep -q 'Machine:.*AArch64'
+          readelf -l warp-c | grep -q '/system/bin/linker64'
+          readelf -d warp-c | grep -q 'libc++_shared.so'
 
       - name: Package release tarball
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          PKG="warp-c-${VERSION}-${TARGET}"
+          PKG="warp-c-${VERSION}-android-arm64"
           mkdir -p "dist/$PKG"
           cp warp-c "dist/$PKG/"
           cp README.md "dist/$PKG/"
-          if [ "$TARGET" = "android-arm64" ]; then
-            SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-            cp "$SDK/ndk/26.3.11579265/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "dist/$PKG/"
-          fi
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "dist/$PKG/"
           tar -czf "$PKG.tar.gz" -C dist "$PKG"
           sha256sum "$PKG.tar.gz" > "$PKG.tar.gz.sha256"
           ls -lh "$PKG.tar.gz" "$PKG.tar.gz.sha256"
@@ -102,7 +83,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: warp-c-${{ env.VERSION }}-${{ matrix.target }}
+          name: warp-c-${{ env.VERSION }}-android-arm64
           path: |
             warp-c-*.tar.gz
             warp-c-*.tar.gz.sha256
