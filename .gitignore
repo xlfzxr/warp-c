@@ -1,0 +1,9 @@
+# warp-c build artifacts (binaries and objects)
+warp-c
+warp-c.new
+*.o
+build/
+
+# runtime artifacts
+socks.log
+socks.pid

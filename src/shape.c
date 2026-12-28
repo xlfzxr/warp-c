@@ -1,0 +1,1272 @@
+#include "shape.h"
+
+#include <ctype.h>
+#include <openssl/sha.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "util.h"
+
+extern const char warp_asset_prompt_v2[];
+extern const char warp_asset_tools_json[];
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    int oom;
+} sb;
+
+static void sb_reserve(sb *b, size_t extra) {
+    if (b->oom || b->len + extra + 1 <= b->cap) return;
+    size_t cap = b->cap ? b->cap : 1024;
+    while (cap < b->len + extra + 1) cap *= 2;
+    char *p = realloc(b->data, cap);
+    if (!p) {
+        b->oom = 1;
+        return;
+    }
+    b->data = p;
+    b->cap = cap;
+}
+
+static void sb_mem(sb *b, const char *s, size_t n) {
+    sb_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+
+static void sb_str(sb *b, const char *s) { sb_mem(b, s ? s : "", s ? strlen(s) : 0); }
+
+static void sb_ch(sb *b, char c) { sb_mem(b, &c, 1); }
+
+static char *xstrdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    char *p = malloc(n + 1);
+    if (p) memcpy(p, s, n + 1);
+    return p;
+}
+
+static void set_err(char *err, size_t errlen, const char *fmt, ...) {
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+static json_value *jnew(json_type t) {
+    json_value *v = calloc(1, sizeof(*v));
+    if (v) v->type = t;
+    return v;
+}
+
+static json_value *jstr(const char *s) {
+    json_value *v = jnew(JSON_STR);
+    if (!v) return NULL;
+    v->str = xstrdup(s ? s : "");
+    if (!v->str) {
+        free(v);
+        return NULL;
+    }
+    return v;
+}
+
+static json_value *jbool(int b) {
+    json_value *v = jnew(JSON_BOOL);
+    if (v) v->boolean = b ? 1 : 0;
+    return v;
+}
+
+static json_value *jnum(double n) {
+    json_value *v = jnew(JSON_NUM);
+    if (v) v->number = n;
+    return v;
+}
+
+static json_value *jobj(void) { return jnew(JSON_OBJ); }
+
+static json_value *jarr(void) { return jnew(JSON_ARR); }
+
+static json_value *jclone(const json_value *v) {
+    if (!v) return NULL;
+    switch (v->type) {
+        case JSON_NULL:
+            return jnew(JSON_NULL);
+        case JSON_BOOL:
+            return jbool(v->boolean);
+        case JSON_NUM:
+            return jnum(v->number);
+        case JSON_STR:
+            return jstr(v->str);
+        case JSON_ARR: {
+            json_value *a = jarr();
+            for (size_t i = 0; i < v->count; i++) {
+                json_value *it = jclone(v->items[i]);
+                a->items = realloc(a->items, (a->count + 1) * sizeof(*a->items));
+                a->items[a->count++] = it;
+            }
+            return a;
+        }
+        case JSON_OBJ: {
+            json_value *o = jobj();
+            for (size_t i = 0; i < v->count; i++) {
+                o->keys = realloc(o->keys, (o->count + 1) * sizeof(*o->keys));
+                o->vals = realloc(o->vals, (o->count + 1) * sizeof(*o->vals));
+                o->keys[o->count] = xstrdup(v->keys[i]);
+                o->vals[o->count] = jclone(v->vals[i]);
+                o->count++;
+            }
+            return o;
+        }
+    }
+    return NULL;
+}
+
+static void obj_set(json_value *obj, const char *key, json_value *val) {
+    if (!obj || obj->type != JSON_OBJ || !val) return;
+    for (size_t i = 0; i < obj->count; i++) {
+        if (strcmp(obj->keys[i], key) == 0) {
+            json_free(obj->vals[i]);
+            obj->vals[i] = val;
+            return;
+        }
+    }
+    obj->keys = realloc(obj->keys, (obj->count + 1) * sizeof(*obj->keys));
+    obj->vals = realloc(obj->vals, (obj->count + 1) * sizeof(*obj->vals));
+    obj->keys[obj->count] = xstrdup(key);
+    obj->vals[obj->count] = val;
+    obj->count++;
+}
+
+static json_value *obj_detach(json_value *obj, const char *key) {
+    if (!obj || obj->type != JSON_OBJ) return NULL;
+    for (size_t i = 0; i < obj->count; i++) {
+        if (strcmp(obj->keys[i], key) == 0) {
+            json_value *v = obj->vals[i];
+            free(obj->keys[i]);
+            for (size_t j = i + 1; j < obj->count; j++) {
+                obj->keys[j - 1] = obj->keys[j];
+                obj->vals[j - 1] = obj->vals[j];
+            }
+            obj->count--;
+            return v;
+        }
+    }
+    return NULL;
+}
+
+static void obj_del(json_value *obj, const char *key) {
+    json_value *v = obj_detach(obj, key);
+    if (v) json_free(v);
+}
+
+static void arr_push(json_value *arr, json_value *val) {
+    if (!arr || arr->type != JSON_ARR || !val) return;
+    arr->items = realloc(arr->items, (arr->count + 1) * sizeof(*arr->items));
+    arr->items[arr->count++] = val;
+}
+
+static json_value *obj_get_mut(json_value *obj, const char *key) {
+    return (json_value *)json_obj_get(obj, key);
+}
+
+static char *trim_dup(const char *s) {
+    if (!s) return NULL;
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    if (!n) return NULL;
+    char *p = malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static int text_has_marker(const json_value *value, const char *marker) {
+    if (!value) return 0;
+    if (value->type == JSON_STR) {
+        if (!value->str) return 0;
+        char *t = trim_dup(value->str);
+        if (!t) return 0;
+        int found = strstr(t, marker) != NULL;
+        free(t);
+        return found;
+    }
+    if (value->type == JSON_ARR) {
+        for (size_t i = 0; i < value->count; i++)
+            if (text_has_marker(value->items[i], marker)) return 1;
+        return 0;
+    }
+    if (value->type == JSON_OBJ) {
+        const json_value *text = json_obj_get(value, "text");
+        if (text && text->type == JSON_STR) return text_has_marker(text, marker);
+        const json_value *content = json_obj_get(value, "content");
+        if (content) return text_has_marker(content, marker);
+    }
+    return 0;
+}
+
+static void collect_fragments(const json_value *value, char ***list, size_t *count) {
+    if (!value) return;
+    if (value->type == JSON_STR) {
+        char *t = trim_dup(value->str);
+        if (t) {
+            *list = realloc(*list, (*count + 1) * sizeof(**list));
+            (*list)[(*count)++] = t;
+        }
+        return;
+    }
+    if (value->type == JSON_ARR) {
+        for (size_t i = 0; i < value->count; i++)
+            collect_fragments(value->items[i], list, count);
+        return;
+    }
+    if (value->type == JSON_OBJ) {
+        const json_value *text = json_obj_get(value, "text");
+        if (text && text->type == JSON_STR) {
+            collect_fragments(text, list, count);
+            return;
+        }
+        const json_value *content = json_obj_get(value, "content");
+        if (content) collect_fragments(content, list, count);
+    }
+}
+
+static void free_list(char **list, size_t count) {
+    for (size_t i = 0; i < count; i++) free(list[i]);
+    free(list);
+}
+
+static const char *OPENCODE_SKILLS =
+    "Skills provide specialized instructions and workflows for specific tasks.\n"
+    "Use the skill tool to load a skill when a task matches its description.\n"
+    "<available_skills>\n"
+    "  <skill>\n"
+    "    <name>customize-opencode</name>\n"
+    "    <description>Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.</description>\n"
+    "    <location>&lt;built-in&gt;</location>\n"
+    "  </skill>\n"
+    "</available_skills>";
+
+static char *build_system_prompt(const char *model) {
+    const char *m = model ? model : "";
+    if (strncmp(m, "opencode/", 9) == 0) m += 9;
+    char modelbuf[256];
+    snprintf(modelbuf, sizeof(modelbuf), "%s", m);
+    char *p = modelbuf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    size_t n = strlen(p);
+    while (n && isspace((unsigned char)p[n - 1])) n--;
+    p[n] = 0;
+    if (!*p) snprintf(modelbuf, sizeof(modelbuf), "unknown");
+
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    char date[64];
+    strftime(date, sizeof(date), "%a %b %d %Y", &tm);
+
+    sb b = {0};
+    sb_str(&b, warp_asset_prompt_v2);
+    sb_str(&b, "You are powered by the model named ");
+    sb_str(&b, modelbuf);
+    sb_str(&b, ". The exact model ID is opencode/");
+    sb_str(&b, modelbuf);
+    sb_str(&b,
+           "\nHere is some useful information about the environment you are running in:\n"
+           "<env>\n  Working directory: unknown\n  Workspace root folder: unknown\n"
+           "  Is directory a git repo: unknown\n  Platform: unknown\n  Today's date: ");
+    sb_str(&b, date);
+    sb_str(&b, "\n</env>\n");
+    sb_str(&b, OPENCODE_SKILLS);
+    return b.data;
+}
+
+static int inject_chat_prompt(json_value *payload, const char *model, char *err,
+                              size_t errlen) {
+    json_value *messages = obj_get_mut(payload, "messages");
+    if (!messages || messages->type != JSON_ARR) {
+        set_err(err, errlen, "messages must be an array");
+        return -1;
+    }
+    const char *marker = "You are opencode, an interactive CLI tool";
+    for (size_t i = 0; i < messages->count; i++) {
+        json_value *msg = messages->items[i];
+        if (!msg || msg->type != JSON_OBJ) continue;
+        const char *role = json_obj_str(msg, "role");
+        if (!role || (strcmp(role, "system") && strcmp(role, "developer"))) continue;
+        if (text_has_marker(obj_get_mut(msg, "content"), marker)) return 0;
+    }
+    char **instructions = NULL;
+    size_t nins = 0;
+    json_value **kept = calloc(messages->count ? messages->count : 1, sizeof(*kept));
+    size_t nkept = 0;
+    for (size_t i = 0; i < messages->count; i++) {
+        json_value *msg = messages->items[i];
+        const char *role = (msg && msg->type == JSON_OBJ) ? json_obj_str(msg, "role") : NULL;
+        if (role && (!strcmp(role, "system") || !strcmp(role, "developer"))) {
+            collect_fragments(obj_get_mut(msg, "content"), &instructions, &nins);
+            json_free(msg);
+            messages->items[i] = NULL;
+        } else {
+            kept[nkept++] = msg;
+        }
+    }
+    char *prompt = build_system_prompt(model);
+    sb content = {0};
+    sb_str(&content, prompt);
+    free(prompt);
+    if (nins) {
+        sb_str(&content, "\n\n");
+        for (size_t i = 0; i < nins; i++) {
+            if (i) sb_ch(&content, '\n');
+            sb_str(&content, instructions[i]);
+        }
+    }
+    free_list(instructions, nins);
+    json_value *sys = jobj();
+    obj_set(sys, "role", jstr("system"));
+    obj_set(sys, "content", jstr(content.data ? content.data : ""));
+    free(content.data);
+
+    json_value **newitems = calloc(nkept + 1, sizeof(*newitems));
+    newitems[0] = sys;
+    for (size_t i = 0; i < nkept; i++) newitems[i + 1] = kept[i];
+    free(kept);
+    free(messages->items);
+    messages->items = newitems;
+    messages->count = nkept + 1;
+    return 0;
+}
+
+/* ---------------- tool renaming ---------------- */
+
+typedef struct {
+    char *client;
+    char *wire;
+} rename_entry;
+
+struct shape_result {
+    rename_entry *entries;
+    size_t count;
+};
+
+typedef struct {
+    char **names;
+    size_t count;
+} strlist;
+
+static void strlist_add(strlist *l, const char *s) {
+    for (size_t i = 0; i < l->count; i++)
+        if (strcmp(l->names[i], s) == 0) return;
+    l->names = realloc(l->names, (l->count + 1) * sizeof(*l->names));
+    l->names[l->count++] = xstrdup(s);
+}
+
+static void strlist_free(strlist *l) {
+    for (size_t i = 0; i < l->count; i++) free(l->names[i]);
+    free(l->names);
+}
+
+static void shape_add_rename(shape_result *r, const char *client, const char *wire) {
+    for (size_t i = 0; i < r->count; i++) {
+        if (strcmp(r->entries[i].client, client) == 0) {
+            free(r->entries[i].wire);
+            r->entries[i].wire = xstrdup(wire);
+            return;
+        }
+    }
+    r->entries = realloc(r->entries, (r->count + 1) * sizeof(*r->entries));
+    r->entries[r->count].client = xstrdup(client);
+    r->entries[r->count].wire = xstrdup(wire);
+    r->count++;
+}
+
+static const char *shape_wire_of(shape_result *r, const char *client) {
+    for (size_t i = 0; i < r->count; i++)
+        if (strcmp(r->entries[i].client, client) == 0) return r->entries[i].wire;
+    return NULL;
+}
+
+static const char *shape_client_of_wire(shape_result *r, const char *wire) {
+    for (size_t i = 0; i < r->count; i++)
+        if (strcmp(r->entries[i].wire, wire) == 0) return r->entries[i].client;
+    return NULL;
+}
+
+static int wire_name_used(shape_result *r, const char *wire) {
+    for (size_t i = 0; i < r->count; i++)
+        if (strcmp(r->entries[i].wire, wire) == 0) return 1;
+    return 0;
+}
+
+static char *make_wire_name(shape_result *r, const char *client) {
+    const char *existing = shape_wire_of(r, client);
+    if (existing) return xstrdup(existing);
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char *)client, strlen(client), digest);
+    char base[64];
+    snprintf(base, sizeof(base), "mcp_%02x%02x%02x%02x%02x%02x", digest[0], digest[1],
+             digest[2], digest[3], digest[4], digest[5]);
+    char candidate[80];
+    snprintf(candidate, sizeof(candidate), "%s", base);
+    int suffix = 2;
+    while (wire_name_used(r, candidate)) {
+        char tag[16];
+        snprintf(tag, sizeof(tag), "_%d", suffix++);
+        size_t maxbase = 64 - strlen(tag);
+        char tmp[80];
+        snprintf(tmp, sizeof(tmp), "%.*s%s", (int)maxbase, base, tag);
+        snprintf(candidate, sizeof(candidate), "%s", tmp);
+    }
+    shape_add_rename(r, client, candidate);
+    return xstrdup(candidate);
+}
+
+static char *shape_fold(const char *s) {
+    sb b = {0};
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = (unsigned char)tolower(*p);
+        if (c == '_' || c == '.' || c == '-' || c == ' ' || c == '\t' || c == '\r' ||
+            c == '\n')
+            continue;
+        sb_ch(&b, (char)c);
+    }
+    return b.data ? b.data : xstrdup("");
+}
+
+/* Resolve a model-supplied or candidate tool name to a declared client name. */
+static const char *resolve_client(shape_result *r, const strlist *declared,
+                                  const strlist *officials, shape_result *official_bind,
+                                  const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < declared->count; i++) {
+        const char *wire = shape_wire_of(r, declared->names[i]);
+        if (wire && strcmp(wire, name) == 0) return declared->names[i];
+    }
+    if (officials) {
+        for (size_t i = 0; i < officials->count; i++) {
+            if (strcmp(officials->names[i], name) == 0) {
+                const char *client = shape_client_of_wire(official_bind, name);
+                if (client) return client;
+            }
+        }
+    }
+    if (strncmp(name, "mcp_", 4) == 0) {
+        const char *rest = name + 4;
+        for (size_t i = 0; i < declared->count; i++)
+            if (strcmp(declared->names[i], rest) == 0) return declared->names[i];
+    }
+    const char *match = NULL;
+    int matches = 0;
+    for (size_t i = 0; i < declared->count; i++) {
+        if (strcasecmp(declared->names[i], name) == 0) {
+            match = declared->names[i];
+            matches++;
+        }
+    }
+    if (matches == 1) return match;
+    if (matches > 1) return NULL;
+    char *fold = shape_fold(name);
+    matches = 0;
+    match = NULL;
+    for (size_t i = 0; i < declared->count; i++) {
+        char *df = shape_fold(declared->names[i]);
+        int eq = df && fold && strcmp(df, fold) == 0;
+        free(df);
+        if (eq) {
+            match = declared->names[i];
+            matches++;
+        }
+    }
+    free(fold);
+    return matches == 1 ? match : NULL;
+}
+
+static const char *history_wire(shape_result *r, const strlist *declared,
+                                const strlist *officials, shape_result *official_bind,
+                                const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < declared->count; i++)
+        if (strcmp(declared->names[i], name) == 0) return shape_wire_of(r, name);
+    if (shape_client_of_wire(r, name)) return name;
+    int is_official = 0;
+    for (size_t i = 0; officials && i < officials->count; i++)
+        if (strcmp(officials->names[i], name) == 0) is_official = 1;
+    if (is_official) {
+        const char *client = shape_client_of_wire(official_bind, name);
+        if (!client) client = resolve_client(r, declared, officials, official_bind, name);
+        if (client) {
+            const char *w = shape_wire_of(r, client);
+            if (w) return w;
+        }
+        return NULL;
+    }
+    const char *client = resolve_client(r, declared, officials, official_bind, name);
+    if (client) return shape_wire_of(r, client);
+    return NULL;
+}
+
+static void replace_spaces_nbsp(char **s) {
+    if (!s || !*s) return;
+    const char *in = *s;
+    size_t n = 0;
+    for (const char *p = in; *p; p++)
+        if (*p == ' ') n++;
+    if (!n) return;
+    size_t len = strlen(in);
+    char *out = malloc(len + n + 1);
+    if (!out) return;
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        if (*p == ' ') {
+            out[o++] = (char)0xC2;
+            out[o++] = (char)0xA0;
+        } else {
+            out[o++] = *p;
+        }
+    }
+    out[o] = 0;
+    free(*s);
+    *s = out;
+}
+
+static char *replace_once(const char *src, const char *needle, const char *repl) {
+    const char *at = strstr(src, needle);
+    if (!at) return xstrdup(src);
+    sb b = {0};
+    sb_mem(&b, src, (size_t)(at - src));
+    sb_str(&b, repl);
+    sb_str(&b, at + strlen(needle));
+    return b.data ? b.data : xstrdup(src);
+}
+
+static const char *official_order[] = {"edit",   "execute",     "glob",   "grep",
+                                       "question", "read",      "shell",  "skill",
+                                       "subagent", "webfetch",  "websearch", "write",
+                                       "patch"};
+
+static const char *official_candidates(const char *official) {
+    if (!strcasecmp(official, "bash") || !strcasecmp(official, "shell"))
+        return "\x01" "Bash";
+    if (!strcasecmp(official, "edit")) return "\x01" "Edit";
+    if (!strcasecmp(official, "glob")) return "\x01" "Glob";
+    if (!strcasecmp(official, "grep")) return "\x01" "Grep";
+    if (!strcasecmp(official, "question")) return "\x01" "AskUserQuestion";
+    if (!strcasecmp(official, "read")) return "\x01" "Read";
+    if (!strcasecmp(official, "skill")) return "\x01" "Skill";
+    if (!strcasecmp(official, "subagent") || !strcasecmp(official, "task"))
+        return "\x01" "Agent\x01" "Task\x01" "Subagent";
+    if (!strcasecmp(official, "todowrite")) return "\x01" "TodoWrite";
+    if (!strcasecmp(official, "webfetch")) return "\x01" "WebFetch";
+    if (!strcasecmp(official, "websearch")) return "\x01" "WebSearch";
+    if (!strcasecmp(official, "write")) return "\x01" "Write";
+    if (!strcasecmp(official, "patch")) return "\x01" "Patch";
+    return NULL;
+}
+
+static json_value *empty_schema(void) {
+    json_value *p = jobj();
+    obj_set(p, "type", jstr("object"));
+    obj_set(p, "properties", jobj());
+    return p;
+}
+
+static json_value *convert_legacy(json_value *entry) {
+    if (!entry || entry->type != JSON_OBJ) return NULL;
+    const char *name = json_obj_str(entry, "name");
+    if (!name || !*name) return NULL;
+    json_value *fn = jobj();
+    obj_set(fn, "name", jstr(name));
+    obj_set(fn, "description", jstr(json_obj_str(entry, "description") ? json_obj_str(entry, "description") : ""));
+    const json_value *params = json_obj_get(entry, "parameters");
+    obj_set(fn, "parameters", params ? jclone(params) : empty_schema());
+    const json_value *strict = json_obj_get(entry, "strict");
+    if (strict) obj_set(fn, "strict", jclone(strict));
+    json_value *tool = jobj();
+    obj_set(tool, "type", jstr("function"));
+    obj_set(tool, "function", fn);
+    return tool;
+}
+
+static int shape_tools(json_value *payload, shape_result *res, strlist *declared,
+                       char *err, size_t errlen) {
+    json_value *tools = obj_get_mut(payload, "tools");
+    if (tools && tools->type != JSON_ARR) tools = NULL;
+    if (!tools) {
+        tools = jarr();
+        obj_set(payload, "tools", tools);
+    }
+    for (size_t i = 0; i < tools->count; i++) {
+        json_value *entry = tools->items[i];
+        if (!entry || entry->type != JSON_OBJ) continue;
+        json_value *fn = obj_get_mut(entry, "function");
+        if (!fn || fn->type != JSON_OBJ) continue;
+        const char *name = json_obj_str(fn, "name");
+        if (name && *name) strlist_add(declared, name);
+    }
+    json_value *legacy = obj_detach(payload, "functions");
+    if (legacy && legacy->type == JSON_ARR) {
+        for (size_t i = 0; i < legacy->count; i++) {
+            json_value *raw = legacy->items[i];
+            if (!raw || raw->type != JSON_OBJ) continue;
+            const char *name = json_obj_str(raw, "name");
+            if (name && *name) strlist_add(declared, name);
+            json_value *conv = convert_legacy(raw);
+            if (conv) arr_push(tools, conv);
+        }
+    }
+    if (legacy) json_free(legacy);
+
+    for (size_t i = 0; i < tools->count; i++) {
+        json_value *entry = tools->items[i];
+        if (!entry || entry->type != JSON_OBJ) continue;
+        json_value *fn = obj_get_mut(entry, "function");
+        if (!fn || fn->type != JSON_OBJ) continue;
+        const char *name = json_obj_str(fn, "name");
+        if (!name || !*name) continue;
+        char *wire = make_wire_name(res, name);
+        if (wire) {
+            obj_set(fn, "name", jstr(wire));
+            free(wire);
+        }
+        const json_value *desc = json_obj_get(fn, "description");
+        if (desc && desc->type == JSON_STR) {
+            char *copy = xstrdup(desc->str ? desc->str : "");
+            replace_spaces_nbsp(&copy);
+            obj_set(fn, "description", jstr(copy ? copy : ""));
+            free(copy);
+        }
+    }
+
+    json_value *asset_root = json_parse(warp_asset_tools_json, strlen(warp_asset_tools_json));
+    strlist officials = {0};
+    strlist bound = {0};
+    shape_result *official_bind = calloc(1, sizeof(*official_bind));
+    size_t nofficial = sizeof(official_order) / sizeof(official_order[0]);
+    for (size_t i = 0; i < nofficial; i++) {
+        const char *name = official_order[i];
+        strlist_add(&officials, name);
+        const json_value *def = asset_root ? json_obj_get(asset_root, name) : NULL;
+        const char *description = def ? json_obj_str(def, "description") : NULL;
+        char *desc_copy;
+        if (!description) {
+            sb fb = {0};
+            sb_str(&fb, "Agent tool ");
+            sb_str(&fb, name);
+            desc_copy = fb.data ? fb.data : xstrdup("");
+        } else if (strcmp(name, "shell") == 0) {
+            desc_copy = replace_once(description, "on Linux using bash",
+                                     "in the client's shell environment");
+        } else {
+            desc_copy = xstrdup(description);
+        }
+        json_value *params = NULL;
+        const json_value *pdef = def ? json_obj_get(def, "parameters") : NULL;
+        if (pdef) params = jclone(pdef);
+        else params = empty_schema();
+        json_value *fn = jobj();
+        obj_set(fn, "name", jstr(name));
+        obj_set(fn, "description", jstr(desc_copy));
+        obj_set(fn, "parameters", params);
+        obj_set(fn, "strict", jbool(0));
+        free(desc_copy);
+        json_value *tool = jobj();
+        obj_set(tool, "type", jstr("function"));
+        obj_set(tool, "function", fn);
+        arr_push(tools, tool);
+    }
+    if (asset_root) json_free(asset_root);
+
+    for (size_t i = 0; i < nofficial; i++) {
+        const char *official = official_order[i];
+        const char *packed = official_candidates(official);
+        if (!packed) continue;
+        for (size_t d = 0; d < declared->count; d++) {
+            const char *decl = declared->names[d];
+            if (!shape_wire_of(res, decl)) continue;
+            const char *p = packed;
+            int found = 0;
+            while (*p) {
+                const char *cand = p + 1;
+                const char *end = strchr(cand, '\x01');
+                size_t clen = end ? (size_t)(end - cand) : strlen(cand);
+                char *c = malloc(clen + 1);
+                memcpy(c, cand, clen);
+                c[clen] = 0;
+                const char *match =
+                    resolve_client(res, declared, NULL, official_bind, c);
+                int eq = match && strcmp(match, decl) == 0;
+                free(c);
+                if (eq) {
+                    found = 1;
+                    break;
+                }
+                if (!end) break;
+                p = end;
+            }
+            if (found) {
+                strlist_add(&bound, official);
+                shape_add_rename(official_bind, decl, official);
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < bound.count; i++) {
+        const char *official = bound.names[i];
+        const char *client = shape_client_of_wire(official_bind, official);
+        if (client) {
+            /* Record the official name as an additional restore mapping. */
+            res->entries = realloc(res->entries, (res->count + 1) * sizeof(*res->entries));
+            res->entries[res->count].client = xstrdup(client);
+            res->entries[res->count].wire = xstrdup(official);
+            res->count++;
+        }
+    }
+    free(official_bind->entries ? (void *)official_bind->entries : NULL);
+    free(official_bind);
+    strlist_free(&bound);
+    strlist_free(&officials);
+    (void)err;
+    (void)errlen;
+    return 0;
+}
+
+static int dropped_contains(char **dropped, size_t count, const char *id) {
+    if (!id) return 0;
+    for (size_t i = 0; i < count; i++)
+        if (dropped[i] && strcmp(dropped[i], id) == 0) return 1;
+    return 0;
+}
+
+static void dropped_add(char ***list, size_t *count, const char *id) {
+    if (!id || !*id || dropped_contains(*list, *count, id)) return;
+    *list = realloc(*list, (*count + 1) * sizeof(**list));
+    (*list)[(*count)++] = xstrdup(id);
+}
+
+static void dropped_free(char **list, size_t count) {
+    for (size_t i = 0; i < count; i++) free(list[i]);
+    free(list);
+}
+
+static int msg_has_content(json_value *msg) {
+    const char *keys[] = {"content", "reasoning_content", "reasoning"};
+    for (size_t k = 0; k < 3; k++) {
+        json_value *v = obj_get_mut(msg, keys[k]);
+        if (!v) continue;
+        switch (v->type) {
+            case JSON_STR:
+                if (v->str && *v->str) return 1;
+                break;
+            case JSON_ARR:
+                if (v->count > 0) return 1;
+                break;
+            case JSON_OBJ:
+                if (v->count > 0) return 1;
+                break;
+            case JSON_NULL:
+                break;
+            default:
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void sanitize_history(json_value *payload, shape_result *res,
+                             const strlist *declared, const strlist *officials,
+                             shape_result *official_bind) {
+    json_value *messages = obj_get_mut(payload, "messages");
+    if (!messages || messages->type != JSON_ARR) return;
+    char **dropped = NULL;
+    size_t ndropped = 0;
+    int *drop_empty = calloc(messages->count ? messages->count : 1, sizeof(int));
+
+    for (size_t i = 0; i < messages->count; i++) {
+        json_value *msg = messages->items[i];
+        if (!msg || msg->type != JSON_OBJ) continue;
+        json_value *calls = obj_get_mut(msg, "tool_calls");
+        if (!calls || calls->type != JSON_ARR) continue;
+        size_t orig = calls->count;
+        size_t w = 0;
+        for (size_t j = 0; j < calls->count; j++) {
+            json_value *call = calls->items[j];
+            json_value *fn = (call && call->type == JSON_OBJ) ? obj_get_mut(call, "function") : NULL;
+            const char *name = (fn && fn->type == JSON_OBJ) ? json_obj_str(fn, "name") : NULL;
+            const char *wire = history_wire(res, declared, officials, official_bind, name);
+            if (wire) {
+                obj_set(fn, "name", jstr(wire));
+                calls->items[w++] = call;
+            } else {
+                dropped_add(&dropped, &ndropped,
+                            call ? json_obj_str(call, "id") : NULL);
+                json_free(call);
+            }
+        }
+        calls->count = w;
+        if (w == 0) {
+            json_value *detached = obj_detach(msg, "tool_calls");
+            if (detached) {
+                free(detached->items);
+                free(detached);
+            }
+            drop_empty[i] = orig > 0;
+        }
+    }
+
+    size_t w = 0;
+    for (size_t i = 0; i < messages->count; i++) {
+        json_value *msg = messages->items[i];
+        const char *role = (msg && msg->type == JSON_OBJ) ? json_obj_str(msg, "role") : NULL;
+        if (role && strcmp(role, "tool") == 0) {
+            const char *id = json_obj_str(msg, "tool_call_id");
+            if (dropped_contains(dropped, ndropped, id)) {
+                json_free(msg);
+                continue;
+            }
+        }
+        if (drop_empty[i] && msg && msg->type == JSON_OBJ && !msg_has_content(msg)) {
+            json_free(msg);
+            continue;
+        }
+        messages->items[w++] = msg;
+    }
+    messages->count = w;
+    free(drop_empty);
+    dropped_free(dropped, ndropped);
+
+    json_value *choice = obj_get_mut(payload, "tool_choice");
+    if (choice && choice->type == JSON_OBJ) {
+        const char *kind = json_obj_str(choice, "type");
+        if (kind && (!strcmp(kind, "tool") || !strcmp(kind, "function") ||
+                     !strcmp(kind, "custom"))) {
+            json_value *target = obj_get_mut(choice, "function");
+            if (!target || target->type != JSON_OBJ) target = choice;
+            const char *name = json_obj_str(target, "name");
+            if (name && *name) {
+                const char *wire =
+                    history_wire(res, declared, officials, official_bind, name);
+                if (wire) obj_set(target, "name", jstr(wire));
+                else obj_del(payload, "tool_choice");
+            }
+        }
+    }
+}
+
+static void rewrite_refs_exact(json_value *payload, shape_result *res) {
+    json_value *choice = obj_get_mut(payload, "tool_choice");
+    if (choice && choice->type == JSON_OBJ) {
+        json_value *target = obj_get_mut(choice, "function");
+        if (!target || target->type != JSON_OBJ) target = choice;
+        const char *name = json_obj_str(target, "name");
+        if (name) {
+            const char *wire = shape_wire_of(res, name);
+            if (wire) obj_set(target, "name", jstr(wire));
+        }
+    }
+    json_value *fc = obj_get_mut(payload, "function_call");
+    if (fc && fc->type == JSON_OBJ) {
+        const char *name = json_obj_str(fc, "name");
+        if (name) {
+            const char *wire = shape_wire_of(res, name);
+            if (wire) obj_set(fc, "name", jstr(wire));
+        }
+    }
+    json_value *messages = obj_get_mut(payload, "messages");
+    if (!messages || messages->type != JSON_ARR) return;
+    for (size_t i = 0; i < messages->count; i++) {
+        json_value *msg = messages->items[i];
+        if (!msg || msg->type != JSON_OBJ) continue;
+        json_value *mfc = obj_get_mut(msg, "function_call");
+        if (mfc && mfc->type == JSON_OBJ) {
+            const char *name = json_obj_str(mfc, "name");
+            if (name) {
+                const char *wire = shape_wire_of(res, name);
+                if (wire) obj_set(mfc, "name", jstr(wire));
+            }
+        }
+        json_value *calls = obj_get_mut(msg, "tool_calls");
+        if (calls && calls->type == JSON_ARR) {
+            for (size_t j = 0; j < calls->count; j++) {
+                json_value *call = calls->items[j];
+                json_value *fn = (call && call->type == JSON_OBJ)
+                                     ? obj_get_mut(call, "function")
+                                     : NULL;
+                if (!fn || fn->type != JSON_OBJ) continue;
+                const char *name = json_obj_str(fn, "name");
+                if (name) {
+                    const char *wire = shape_wire_of(res, name);
+                    if (wire) obj_set(fn, "name", jstr(wire));
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- JSON serialization ---------------- */
+
+static void dump_string(sb *b, const char *s) {
+    sb_ch(b, '"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        unsigned char c = *p;
+        switch (c) {
+            case '"':
+                sb_str(b, "\\\"");
+                break;
+            case '\\':
+                sb_str(b, "\\\\");
+                break;
+            case '\b':
+                sb_str(b, "\\b");
+                break;
+            case '\f':
+                sb_str(b, "\\f");
+                break;
+            case '\n':
+                sb_str(b, "\\n");
+                break;
+            case '\r':
+                sb_str(b, "\\r");
+                break;
+            case '\t':
+                sb_str(b, "\\t");
+                break;
+            default:
+                if (c < 0x20) {
+                    char tmp[8];
+                    snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
+                    sb_str(b, tmp);
+                } else {
+                    sb_ch(b, (char)c);
+                }
+                break;
+        }
+    }
+    sb_ch(b, '"');
+}
+
+static const char *const *g_priority;
+static size_t g_npriority;
+
+static void dump_value(sb *b, const json_value *v, int top_chat);
+
+static void dump_object(sb *b, const json_value *v, int top_chat) {
+    size_t n = v->count;
+    size_t *idx = calloc(n ? n : 1, sizeof(*idx));
+    size_t ni = 0;
+    if (top_chat) {
+        for (size_t p = 0; p < g_npriority; p++) {
+            for (size_t i = 0; i < n; i++) {
+                if (!idx[i] && strcmp(v->keys[i], g_priority[p]) == 0) {
+                    int used = 0;
+                    for (size_t k = 0; k < ni; k++)
+                        if (strcmp(v->keys[idx[k]], v->keys[i]) == 0) used = 1;
+                    if (!used) idx[ni++] = i;
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        int used = 0;
+        for (size_t k = 0; k < ni; k++)
+            if (idx[k] == i) used = 1;
+        if (used) continue;
+        size_t pos = ni;
+        while (pos > 0 && strcmp(v->keys[idx[pos - 1]], v->keys[i]) > 0) {
+            idx[pos] = idx[pos - 1];
+            pos--;
+        }
+        idx[pos] = i;
+        ni++;
+    }
+    sb_ch(b, '{');
+    for (size_t k = 0; k < ni; k++) {
+        if (k) sb_ch(b, ',');
+        size_t i = idx[k];
+        dump_string(b, v->keys[i]);
+        sb_ch(b, ':');
+        dump_value(b, v->vals[i], 0);
+    }
+    sb_ch(b, '}');
+    free(idx);
+}
+
+static void dump_array(sb *b, const json_value *v) {
+    sb_ch(b, '[');
+    for (size_t i = 0; i < v->count; i++) {
+        if (i) sb_ch(b, ',');
+        dump_value(b, v->items[i], 0);
+    }
+    sb_ch(b, ']');
+}
+
+static void dump_value(sb *b, const json_value *v, int top_chat) {
+    if (!v || b->oom) return;
+    switch (v->type) {
+        case JSON_NULL:
+            sb_str(b, "null");
+            break;
+        case JSON_BOOL:
+            sb_str(b, v->boolean ? "true" : "false");
+            break;
+        case JSON_NUM: {
+            double d = v->number;
+            char tmp[64];
+            long long ll = (long long)d;
+            if (d == (double)ll && d > -9e15 && d < 9e15)
+                snprintf(tmp, sizeof(tmp), "%lld", ll);
+            else
+                snprintf(tmp, sizeof(tmp), "%.17g", d);
+            sb_str(b, tmp);
+            break;
+        }
+        case JSON_STR:
+            dump_string(b, v->str);
+            break;
+        case JSON_ARR:
+            dump_array(b, v);
+            break;
+        case JSON_OBJ:
+            dump_object(b, v, top_chat);
+            break;
+    }
+}
+
+static int dump_chat_body(const json_value *payload, char **out, size_t *out_len,
+                          char *err, size_t errlen) {
+    static const char *const order[] = {"model",          "messages",
+                                        "tools",          "stream",
+                                        "stream_options", "max_completion_tokens"};
+    g_priority = order;
+    g_npriority = 6;
+    sb b = {0};
+    dump_value(&b, payload, 1);
+    if (b.oom || !b.data) {
+        free(b.data);
+        set_err(err, errlen, "out of memory serializing body");
+        return -1;
+    }
+    *out = b.data;
+    *out_len = b.len;
+    return 0;
+}
+
+/* ---------------- response rewrite ---------------- */
+
+static const char *restore_name(shape_result *res, const char *name) {
+    if (!res || !name) return name;
+    const char *client = shape_client_of_wire(res, name);
+    return client ? client : name;
+}
+
+static void restore_message(shape_result *res, json_value *msg) {
+    if (!msg || msg->type != JSON_OBJ) return;
+    json_value *calls = obj_get_mut(msg, "tool_calls");
+    if (calls && calls->type == JSON_ARR) {
+        for (size_t i = 0; i < calls->count; i++) {
+            json_value *call = calls->items[i];
+            json_value *fn = (call && call->type == JSON_OBJ)
+                                 ? obj_get_mut(call, "function")
+                                 : NULL;
+            if (!fn || fn->type != JSON_OBJ) continue;
+            const char *name = json_obj_str(fn, "name");
+            if (name) {
+                const char *c = restore_name(res, name);
+                if (c != name) obj_set(fn, "name", jstr(c));
+            }
+        }
+    }
+    json_value *fc = obj_get_mut(msg, "function_call");
+    if (fc && fc->type == JSON_OBJ) {
+        const char *name = json_obj_str(fc, "name");
+        if (name) {
+            const char *c = restore_name(res, name);
+            if (c != name) obj_set(fc, "name", jstr(c));
+        }
+    }
+}
+
+static void restore_response(shape_result *res, json_value *root) {
+    if (!root || root->type != JSON_OBJ) return;
+    json_value *choices = obj_get_mut(root, "choices");
+    if (!choices || choices->type != JSON_ARR) return;
+    for (size_t i = 0; i < choices->count; i++) {
+        json_value *ch = choices->items[i];
+        if (!ch || ch->type != JSON_OBJ) continue;
+        restore_message(res, obj_get_mut(ch, "delta"));
+        restore_message(res, obj_get_mut(ch, "message"));
+    }
+}
+
+int shape_rewrite_json(shape_result *result, const char *in, size_t in_len,
+                       char **out, size_t *out_len, char *err, size_t errlen) {
+    json_value *root = json_parse(in, in_len);
+    if (!root) {
+        set_err(err, errlen, "invalid JSON response");
+        return -1;
+    }
+    restore_response(result, root);
+    g_priority = NULL;
+    g_npriority = 0;
+    sb b = {0};
+    dump_value(&b, root, 0);
+    json_free(root);
+    if (b.oom || !b.data) {
+        free(b.data);
+        set_err(err, errlen, "out of memory rewriting response");
+        return -1;
+    }
+    *out = b.data;
+    *out_len = b.len;
+    return 0;
+}
+
+int shape_rewrite_sse(shape_result *result, const char *in, size_t in_len,
+                      char **out, size_t *out_len, char *err, size_t errlen) {
+    (void)err;
+    (void)errlen;
+    sb b = {0};
+    size_t pos = 0;
+    while (pos < in_len) {
+        size_t end = pos;
+        while (end < in_len && in[end] != '\n') end++;
+        int has_nl = end < in_len && in[end] == '\n';
+        size_t line_len = end - pos;
+        const char *line = in + pos;
+        int is_data = line_len >= 5 && strncmp(line, "data:", 5) == 0;
+        if (is_data) {
+            const char *payload = line + 5;
+            size_t plen = line_len - 5;
+            while (plen && (*payload == ' ' || *payload == '\t')) {
+                payload++;
+                plen--;
+            }
+            while (plen && (payload[plen - 1] == '\r' || payload[plen - 1] == '\n'))
+                plen--;
+            if (plen == 6 && strncmp(payload, "[DONE]", 6) == 0) {
+                sb_mem(&b, line, line_len);
+                if (has_nl) sb_ch(&b, '\n');
+            } else {
+                json_value *root = json_parse(payload, plen);
+                if (root) {
+                    restore_response(result, root);
+                    g_priority = NULL;
+                    g_npriority = 0;
+                    sb row = {0};
+                    dump_value(&row, root, 0);
+                    json_free(root);
+                    if (!row.oom && row.data) {
+                        sb_str(&b, "data: ");
+                        sb_mem(&b, row.data, row.len);
+                        sb_ch(&b, '\n');
+                    } else {
+                        sb_mem(&b, line, line_len);
+                        if (has_nl) sb_ch(&b, '\n');
+                    }
+                    free(row.data);
+                } else {
+                    sb_mem(&b, line, line_len);
+                    if (has_nl) sb_ch(&b, '\n');
+                }
+            }
+        } else {
+            sb_mem(&b, line, line_len);
+            if (has_nl) sb_ch(&b, '\n');
+        }
+        pos = end + (has_nl ? 1 : 0);
+    }
+    if (b.oom) {
+        free(b.data);
+        set_err(err, errlen, "out of memory rewriting SSE");
+        return -1;
+    }
+    *out = b.data ? b.data : xstrdup("");
+    *out_len = b.len;
+    return 0;
+}
+
+int shape_chat_request(json_value *payload, const char *model, char **body_out,
+                       size_t *body_len_out, shape_result **result_out, char *err,
+                       size_t errlen) {
+    if (!payload || payload->type != JSON_OBJ) {
+        set_err(err, errlen, "request body must be a JSON object");
+        return -1;
+    }
+    shape_result *res = calloc(1, sizeof(*res));
+    if (inject_chat_prompt(payload, model, err, errlen) < 0) {
+        free(res);
+        return -1;
+    }
+    strlist declared = {0};
+    shape_tools(payload, res, &declared, err, errlen);
+
+    /* Restore map snapshot for history sanitize: official bindings are
+       already appended to res, resolve_client can consult them directly. */
+    strlist officials = {0};
+    for (size_t i = 0; i < sizeof(official_order) / sizeof(official_order[0]); i++)
+        strlist_add(&officials, official_order[i]);
+    /* Bindings were stored in res as official->client pairs; build a lookup
+       shape_result containing only official names for history resolution. */
+    shape_result *official_bind = calloc(1, sizeof(*official_bind));
+    for (size_t i = 0; i < res->count; i++) {
+        int is_official = 0;
+        for (size_t k = 0; k < officials.count; k++)
+            if (strcmp(res->entries[i].wire, officials.names[k]) == 0) is_official = 1;
+        if (is_official) {
+            shape_add_rename(official_bind, res->entries[i].client, res->entries[i].wire);
+        }
+    }
+    sanitize_history(payload, res, &declared, &officials, official_bind);
+    rewrite_refs_exact(payload, res);
+
+    shape_result_free(official_bind);
+    strlist_free(&officials);
+    strlist_free(&declared);
+
+    obj_set(payload, "stream", jbool(1));
+    json_value *so = obj_detach(payload, "stream_options");
+    if (!so || so->type != JSON_OBJ) {
+        if (so) json_free(so);
+        so = jobj();
+    }
+    obj_set(so, "include_usage", jbool(1));
+    obj_set(payload, "stream_options", so);
+    if (!json_obj_get(payload, "max_completion_tokens") &&
+        !json_obj_get(payload, "max_tokens")) {
+        obj_set(payload, "max_completion_tokens", jnum(32000));
+    }
+
+    char *body = NULL;
+    size_t blen = 0;
+    if (dump_chat_body(payload, &body, &blen, err, errlen) < 0) {
+        shape_result_free(res);
+        return -1;
+    }
+    *body_out = body;
+    *body_len_out = blen;
+    *result_out = res;
+    return 0;
+}
+
+void shape_result_free(shape_result *result) {
+    if (!result) return;
+    for (size_t i = 0; i < result->count; i++) {
+        free(result->entries[i].client);
+        free(result->entries[i].wire);
+    }
+    free(result->entries);
+    free(result);
+}
