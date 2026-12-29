@@ -248,49 +248,32 @@ static void free_list(char **list, size_t count) {
     free(list);
 }
 
-static const char *OPENCODE_SKILLS =
-    "Skills provide specialized instructions and workflows for specific tasks.\n"
-    "Use the skill tool to load a skill when a task matches its description.\n"
-    "<available_skills>\n"
-    "  <skill>\n"
-    "    <name>customize-opencode</name>\n"
-    "    <description>Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.</description>\n"
-    "    <location>&lt;built-in&gt;</location>\n"
-    "  </skill>\n"
-    "</available_skills>";
-
+/* Fallback system prompt for clients that do not send the real v2 client
+ * prompt: the captured v2 system verbatim (assets/opencode_prompt_v2.txt,
+ * see the golden-v2 capture), with only the capture date refreshed to today.
+ * The "# Your Model" section still names big-pickle; the upstream gate
+ * tolerates that mismatch (verified: golden body with model swapped to
+ * deepseek returns 200), while a rewritten prompt does not pass. */
 static char *build_system_prompt(const char *model) {
-    const char *m = model ? model : "";
-    if (strncmp(m, "opencode/", 9) == 0) m += 9;
-    char modelbuf[256];
-    snprintf(modelbuf, sizeof(modelbuf), "%s", m);
-    char *p = modelbuf;
-    while (*p && isspace((unsigned char)*p)) p++;
-    size_t n = strlen(p);
-    while (n && isspace((unsigned char)p[n - 1])) n--;
-    p[n] = 0;
-    if (!*p) snprintf(modelbuf, sizeof(modelbuf), "unknown");
-
+    (void)model;
     time_t now = time(NULL);
     struct tm tm;
     gmtime_r(&now, &tm);
     char date[64];
     strftime(date, sizeof(date), "%a %b %d %Y", &tm);
 
+    char *tmpl = xstrdup(warp_asset_prompt_v2);
+    if (!tmpl) return NULL;
+    const char *hit = strstr(tmpl, "Today's date: ");
+    if (!hit) return tmpl;
+    const char *val = hit + strlen("Today's date: ");
+    const char *eol = strchr(val, '\n');
     sb b = {0};
-    sb_str(&b, warp_asset_prompt_v2);
-    sb_str(&b, "You are powered by the model named ");
-    sb_str(&b, modelbuf);
-    sb_str(&b, ". The exact model ID is opencode/");
-    sb_str(&b, modelbuf);
-    sb_str(&b,
-           "\nHere is some useful information about the environment you are running in:\n"
-           "<env>\n  Working directory: unknown\n  Workspace root folder: unknown\n"
-           "  Is directory a git repo: unknown\n  Platform: unknown\n  Today's date: ");
+    sb_mem(&b, tmpl, (size_t)(val - tmpl));
     sb_str(&b, date);
-    sb_str(&b, "\n</env>\n");
-    sb_str(&b, OPENCODE_SKILLS);
-    return b.data;
+    if (eol) sb_str(&b, eol);
+    free(tmpl);
+    return b.data ? b.data : xstrdup(warp_asset_prompt_v2);
 }
 
 static int inject_chat_prompt(json_value *payload, const char *model, char *err,
@@ -301,12 +284,17 @@ static int inject_chat_prompt(json_value *payload, const char *model, char *err,
         return -1;
     }
     const char *marker = "You are opencode, an interactive CLI tool";
+    const char *marker_v2 = "You are an AI agent running in OpenCode, a coding agent harness";
     for (size_t i = 0; i < messages->count; i++) {
         json_value *msg = messages->items[i];
         if (!msg || msg->type != JSON_OBJ) continue;
         const char *role = json_obj_str(msg, "role");
         if (!role || (strcmp(role, "system") && strcmp(role, "developer"))) continue;
-        if (text_has_marker(obj_get_mut(msg, "content"), marker)) return 0;
+        /* A real v2 (or v1) client system prompt is already gate-identical;
+         * keep it verbatim instead of replacing it with our template. */
+        if (text_has_marker(obj_get_mut(msg, "content"), marker) ||
+            text_has_marker(obj_get_mut(msg, "content"), marker_v2))
+            return 0;
     }
     char **instructions = NULL;
     size_t nins = 0;
@@ -360,6 +348,7 @@ typedef struct {
 struct shape_result {
     rename_entry *entries;
     size_t count;
+    int verbatim_tools; /* client already speaks the golden v2 tool set */
 };
 
 typedef struct {
@@ -542,37 +531,26 @@ static void replace_spaces_nbsp(char **s) {
     *s = out;
 }
 
-static char *replace_once(const char *src, const char *needle, const char *repl) {
-    const char *at = strstr(src, needle);
-    if (!at) return xstrdup(src);
-    sb b = {0};
-    sb_mem(&b, src, (size_t)(at - src));
-    sb_str(&b, repl);
-    sb_str(&b, at + strlen(needle));
-    return b.data ? b.data : xstrdup(src);
-}
-
-static const char *official_order[] = {"edit",   "execute",     "glob",   "grep",
-                                       "question", "read",      "shell",  "skill",
-                                       "subagent", "webfetch",  "websearch", "write",
-                                       "patch"};
+/* Golden v2 tool set in wire order (captured from opencode 2.6.7). */
+static const char *official_order[] = {"edit",     "glob",   "grep",     "question",
+                                       "read",     "shell",  "skill",    "subagent",
+                                       "webfetch", "websearch", "write", "execute"};
 
 static const char *official_candidates(const char *official) {
-    if (!strcasecmp(official, "bash") || !strcasecmp(official, "shell"))
-        return "\x01" "Bash";
+    if (!strcasecmp(official, "shell"))
+        return "\x01" "Shell\x01" "Bash";
     if (!strcasecmp(official, "edit")) return "\x01" "Edit";
     if (!strcasecmp(official, "glob")) return "\x01" "Glob";
     if (!strcasecmp(official, "grep")) return "\x01" "Grep";
-    if (!strcasecmp(official, "question")) return "\x01" "AskUserQuestion";
+    if (!strcasecmp(official, "question")) return "\x01" "AskUserQuestion\x01" "Question\x01" "Ask";
     if (!strcasecmp(official, "read")) return "\x01" "Read";
     if (!strcasecmp(official, "skill")) return "\x01" "Skill";
     if (!strcasecmp(official, "subagent") || !strcasecmp(official, "task"))
         return "\x01" "Agent\x01" "Task\x01" "Subagent";
-    if (!strcasecmp(official, "todowrite")) return "\x01" "TodoWrite";
+    if (!strcasecmp(official, "execute")) return "\x01" "Execute";
     if (!strcasecmp(official, "webfetch")) return "\x01" "WebFetch";
     if (!strcasecmp(official, "websearch")) return "\x01" "WebSearch";
     if (!strcasecmp(official, "write")) return "\x01" "Write";
-    if (!strcasecmp(official, "patch")) return "\x01" "Patch";
     return NULL;
 }
 
@@ -629,6 +607,112 @@ static int shape_tools(json_value *payload, shape_result *res, strlist *declared
     }
     if (legacy) json_free(legacy);
 
+    /* The upstream body gate only accepts the golden v2 tool set: exactly the
+     * 12 official definitions in wire order with their original descriptions.
+     * Extra tools (mcp_* or appended definitions) get 429 FreeUsageLimitError
+     * on every model. So:
+     *  - if the client already declares only official names, emit the golden
+     *    tools verbatim and leave history/tool_calls untouched
+     *    (verbatim_tools = 1);
+     *  - otherwise map the client's tool names onto official names (exact
+     *    names first, then official_candidates aliases, case/underscore
+     *    insensitive) and record the mapping in res so history and responses
+     *    are translated. Unmappable client tools are dropped (their history
+     *    entries are removed by sanitize_history). */
+    size_t nofficial = sizeof(official_order) / sizeof(official_order[0]);
+    {
+        int all_identity = declared->count > 0;
+        for (size_t i = 0; i < declared->count && all_identity; i++) {
+            int found = 0;
+            for (size_t k = 0; k < nofficial; k++)
+                if (strcmp(declared->names[i], official_order[k]) == 0) found = 1;
+            if (!found) all_identity = 0;
+        }
+        if (!all_identity) {
+            int taken[sizeof(official_order) / sizeof(official_order[0])] = {0};
+            /* pass 1: exact official names win their slot */
+            for (size_t i = 0; i < declared->count; i++) {
+                for (size_t k = 0; k < nofficial; k++) {
+                    if (!taken[k] && strcmp(declared->names[i], official_order[k]) == 0) {
+                        taken[k] = 1;
+                        shape_add_rename(res, declared->names[i], official_order[k]);
+                        break;
+                    }
+                }
+            }
+            /* pass 2: aliases (Bash -> shell, WebSearch -> websearch, ...) */
+            for (size_t i = 0; i < declared->count; i++) {
+                const char *d = declared->names[i];
+                if (shape_wire_of(res, d)) continue;
+                char *dfold = shape_fold(d);
+                int pick = -1;
+                for (size_t k = 0; k < nofficial && pick < 0; k++) {
+                    if (taken[k]) continue;
+                    const char *packed = official_candidates(official_order[k]);
+                    if (!packed) continue;
+                    const char *p = packed;
+                    while (*p) {
+                        const char *cand = p + 1;
+                        const char *end = strchr(cand, '\x01');
+                        size_t clen = end ? (size_t)(end - cand) : strlen(cand);
+                        char *c = malloc(clen + 1);
+                        if (c) {
+                            memcpy(c, cand, clen);
+                            c[clen] = 0;
+                            char *cfold = shape_fold(c);
+                            if (cfold && dfold && strcmp(cfold, dfold) == 0) pick = (int)k;
+                            free(cfold);
+                            free(c);
+                        }
+                        if (pick >= 0 || !end) break;
+                        p = end;
+                    }
+                }
+                free(dfold);
+                if (pick >= 0) {
+                    taken[pick] = 1;
+                    shape_add_rename(res, d, official_order[pick]);
+                }
+            }
+        }
+
+        json_value *asset_root2 =
+            json_parse(warp_asset_tools_json, strlen(warp_asset_tools_json));
+        if (asset_root2) {
+            json_value *newtools = jarr();
+            for (size_t k = 0; k < nofficial; k++) {
+                const char *name = official_order[k];
+                const json_value *def = json_obj_get(asset_root2, name);
+                if (!def) continue;
+                json_value *fn = jobj();
+                obj_set(fn, "name", jstr(name));
+                obj_set(fn, "description",
+                        jstr(json_obj_str(def, "description") ? json_obj_str(def, "description")
+                                                             : ""));
+                const json_value *params = json_obj_get(def, "parameters");
+                obj_set(fn, "parameters", params ? jclone(params) : empty_schema());
+                const json_value *strict = json_obj_get(def, "strict");
+                if (strict) obj_set(fn, "strict", jclone(strict));
+                json_value *tool = jobj();
+                obj_set(tool, "type", jstr("function"));
+                obj_set(tool, "function", fn);
+                arr_push(newtools, tool);
+            }
+            if (newtools->count > 0) {
+                json_value *old = obj_detach(payload, "tools");
+                if (old) json_free(old);
+                obj_set(payload, "tools", newtools);
+                res->verbatim_tools = all_identity ? 1 : 0;
+                json_free(asset_root2);
+                return 0;
+            }
+            json_free(newtools);
+        }
+        if (asset_root2) json_free(asset_root2);
+    }
+
+    /* Last-resort path (golden asset missing/failed to parse): old renaming
+     * behaviour so the request is still sent. */
     for (size_t i = 0; i < tools->count; i++) {
         json_value *entry = tools->items[i];
         if (!entry || entry->type != JSON_OBJ) continue;
@@ -654,7 +738,6 @@ static int shape_tools(json_value *payload, shape_result *res, strlist *declared
     strlist officials = {0};
     strlist bound = {0};
     shape_result *official_bind = calloc(1, sizeof(*official_bind));
-    size_t nofficial = sizeof(official_order) / sizeof(official_order[0]);
     for (size_t i = 0; i < nofficial; i++) {
         const char *name = official_order[i];
         strlist_add(&officials, name);
@@ -666,9 +749,6 @@ static int shape_tools(json_value *payload, shape_result *res, strlist *declared
             sb_str(&fb, "Agent tool ");
             sb_str(&fb, name);
             desc_copy = fb.data ? fb.data : xstrdup("");
-        } else if (strcmp(name, "shell") == 0) {
-            desc_copy = replace_once(description, "on Linux using bash",
-                                     "in the client's shell environment");
         } else {
             desc_copy = xstrdup(description);
         }
@@ -727,7 +807,6 @@ static int shape_tools(json_value *payload, shape_result *res, strlist *declared
         const char *official = bound.names[i];
         const char *client = shape_client_of_wire(official_bind, official);
         if (client) {
-            /* Record the official name as an additional restore mapping. */
             res->entries = realloc(res->entries, (res->count + 1) * sizeof(*res->entries));
             res->entries[res->count].client = xstrdup(client);
             res->entries[res->count].wire = xstrdup(official);
@@ -1229,8 +1308,10 @@ int shape_chat_request(json_value *payload, const char *model, char **body_out,
             shape_add_rename(official_bind, res->entries[i].client, res->entries[i].wire);
         }
     }
-    sanitize_history(payload, res, &declared, &officials, official_bind);
-    rewrite_refs_exact(payload, res);
+    if (!res->verbatim_tools) {
+        sanitize_history(payload, res, &declared, &officials, official_bind);
+        rewrite_refs_exact(payload, res);
+    }
 
     shape_result_free(official_bind);
     strlist_free(&officials);
@@ -1244,9 +1325,38 @@ int shape_chat_request(json_value *payload, const char *model, char **body_out,
     }
     obj_set(so, "include_usage", jbool(1));
     obj_set(payload, "stream_options", so);
-    if (!json_obj_get(payload, "max_completion_tokens") &&
-        !json_obj_get(payload, "max_tokens")) {
-        obj_set(payload, "max_completion_tokens", jnum(32000));
+    /* The v2 body gate requires max_completion_tokens == 32000 exactly
+     * (verified live: 64 -> 429 FreeUsageLimitError, absent/32000 -> 200;
+     * the real client always sends 32000). Fold any client-supplied
+     * max_tokens/max_completion_tokens to the golden value. */
+    json_value *mt = obj_detach(payload, "max_tokens");
+    if (mt) json_free(mt);
+    json_value *mct = obj_detach(payload, "max_completion_tokens");
+    if (mct) json_free(mct);
+    obj_set(payload, "max_completion_tokens", jnum(32000));
+    /* Keep exactly the golden v2 top-level key set (model, messages, tools,
+     * stream, stream_options, max_completion_tokens). Extra OpenAI fields
+     * (temperature, tool_choice, ...) are not sent by the real v2 client. */
+    {
+        static const char *keep_keys[] = {"model",          "messages",
+                                          "tools",          "stream",
+                                          "stream_options", "max_completion_tokens"};
+        char **drop = NULL;
+        size_t ndrop = 0;
+        for (size_t i = 0; i < payload->count; i++) {
+            int keep = 0;
+            for (size_t k = 0; k < sizeof(keep_keys) / sizeof(keep_keys[0]); k++)
+                if (strcmp(payload->keys[i], keep_keys[k]) == 0) keep = 1;
+            if (!keep) {
+                drop = realloc(drop, (ndrop + 1) * sizeof(*drop));
+                drop[ndrop++] = xstrdup(payload->keys[i]);
+            }
+        }
+        for (size_t i = 0; i < ndrop; i++) {
+            obj_del(payload, drop[i]);
+            free(drop[i]);
+        }
+        free(drop);
     }
 
     char *body = NULL;

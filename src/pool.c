@@ -15,7 +15,13 @@
 #include "reg.h"
 #include "util.h"
 
-#define EGRESS_COOLDOWN_MS 120000
+#define EGRESS_COOLDOWN_DEFAULT_MS 120000
+#define EGRESS_COOLDOWN_MAX_DEFAULT_MS 1800000
+#define MAX_EXIT_AGE_DEFAULT_MS 1800000
+/* A /64 that is retired again within this window accumulates a strike and
+ * its cooldown doubles (capped); strike memory expires after the window. */
+#define EGRESS_STRIKE_WINDOW_MS 3600000
+#define EGRESS_COOLING_MAX 512
 #define REFILL_RETRY_MS 2000
 #define REFILL_FAILURE_THRESHOLD 5
 #define REFILL_BACKOFF_BASE_MS 15000
@@ -55,6 +61,8 @@ typedef struct pool_entry {
     uint64_t window_start_ms;   /* when current window started */
     uint64_t windowed_errors[WARP_WINDOWED_ERROR_SAMPLES]; /* status codes, 0 = unused */
     int windowed_idx;           /* circular index into windowed_errors */
+    int leases;                 /* successful acquires served */
+    uint64_t rotate_after_ms;   /* proactive age-rotation deadline; 0 = never */
 } pool_entry;
 
 typedef struct retire_record {
@@ -68,6 +76,8 @@ typedef struct retire_record {
 typedef struct cooling_entry {
     char key[128];
     uint64_t until_ms;
+    int strikes;
+    uint64_t last_retire_ms;
     struct cooling_entry *next;
 } cooling_entry;
 
@@ -82,6 +92,7 @@ struct warp_pool {
     pthread_mutex_t mu;
     pthread_cond_t cond;
     char stack[16];
+    int masque;
     int size;
     int preload;
     pool_entry *entries;
@@ -108,6 +119,8 @@ struct warp_pool {
     uint64_t bytes_down;
     uint64_t retires;
     uint64_t exits_created;
+    uint64_t proactive_rotations;
+    warp_pool_config cfg;
     retire_record recent_retires[WARP_POOL_RECENT_RETIRES];
     int recent_head;
     int recent_count;
@@ -132,7 +145,39 @@ static void wait_cond_until(warp_pool *p, uint64_t deadline_ms) {
     pthread_cond_timedwait(&p->cond, &p->mu, &ts);
 }
 
-static void egress_key(const char *egress, char *key, size_t cap) {
+warp_pool_config warp_pool_default_config(void) {
+    warp_pool_config cfg;
+    cfg.max_exit_age_ms = MAX_EXIT_AGE_DEFAULT_MS;
+    cfg.max_leases = 0;
+    cfg.cooldown_ms = EGRESS_COOLDOWN_DEFAULT_MS;
+    cfg.cooldown_max_ms = EGRESS_COOLDOWN_MAX_DEFAULT_MS;
+    return cfg;
+}
+
+static warp_pool_config sanitize_pool_config(const warp_pool_config *cfg) {
+    warp_pool_config out = cfg ? *cfg : warp_pool_default_config();
+    if (out.max_leases < 0) out.max_leases = 0;
+    if (out.cooldown_max_ms > 0 && out.cooldown_max_ms < out.cooldown_ms)
+        out.cooldown_max_ms = out.cooldown_ms;
+    return out;
+}
+
+uint64_t warp_cooldown_ms_for_strikes(uint64_t base_ms, uint64_t max_ms, int strikes) {
+    if (base_ms == 0) return 0;
+    if (strikes < 1) strikes = 1;
+    uint64_t v = base_ms;
+    for (int i = 1; i < strikes; i++) {
+        if (max_ms > 0 && v >= max_ms) return max_ms;
+        if (v > UINT64_MAX / 2) return max_ms > 0 ? max_ms : UINT64_MAX;
+        v *= 2;
+    }
+    if (max_ms > 0 && v > max_ms) return max_ms;
+    return v;
+}
+
+int warp_egress_key(const char *egress, char *key, size_t cap) {
+    if (!egress || !key || cap == 0) return -1;
+    key[0] = 0;
     struct in6_addr a6;
     if (inet_pton(AF_INET6, egress, &a6) == 1) {
         memset(a6.s6_addr + 8, 0, 8);
@@ -141,16 +186,43 @@ static void egress_key(const char *egress, char *key, size_t cap) {
             snprintf(key, cap, "%s/64", buf);
         else
             snprintf(key, cap, "%s/64", egress);
-        return;
+        return 1;
     }
     snprintf(key, cap, "%s/32", egress);
+    return 0;
+}
+
+static void egress_key(const char *egress, char *key, size_t cap) {
+    (void)warp_egress_key(egress, key, cap);
+}
+
+/* Proactive age deadline: created + max_age + deterministic jitter in
+ * [0, max_age/10] hashed from the entry id, so exits created together do
+ * not all rotate at the same instant. 0 when age rotation is disabled. */
+static uint64_t compute_rotate_after(const warp_pool *p, uint64_t id, uint64_t created_ms) {
+    uint64_t max_age = p ? p->cfg.max_exit_age_ms : 0;
+    if (max_age == 0) return 0;
+    uint64_t range = max_age / 10;
+    uint64_t jitter = 0;
+    if (range > 0) {
+        uint64_t h = id * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 33;
+        jitter = h % (range + 1);
+    }
+    return created_ms + max_age + jitter;
 }
 
 static void purge_cooling_locked(warp_pool *p, uint64_t now) {
+    /* Expired entries are retained while they are still inside the strike
+     * window so a repeat offender /64 keeps escalating; the list is capped
+     * in add_cooling_locked. */
     cooling_entry **pp = &p->cooling;
     while (*pp) {
         cooling_entry *c = *pp;
-        if (c->until_ms <= now) {
+        int strike_expired =
+            c->last_retire_ms == 0 || now < c->last_retire_ms ||
+            now - c->last_retire_ms > EGRESS_STRIKE_WINDOW_MS;
+        if (c->until_ms <= now && strike_expired) {
             *pp = c->next;
             free(c);
         } else {
@@ -173,20 +245,55 @@ static int has_cooling_key_locked(warp_pool *p, const char *key, uint64_t now) {
     return 0;
 }
 
-static void add_cooling_locked(warp_pool *p, const char *key, uint64_t until) {
-    purge_cooling_locked(p, until > EGRESS_COOLDOWN_MS ? until - EGRESS_COOLDOWN_MS : 0);
-    for (cooling_entry *c = p->cooling; c; c = c->next) {
-        if (strcmp(c->key, key) == 0) {
-            if (c->until_ms < until) c->until_ms = until;
-            return;
-        }
+/* Record a retirement of /64 `key`: bumps its strike count when the last
+ * retire is inside the strike window and cools it for
+ * max(strike-escalated cooldown, min_cooldown_ms). Returns the effective
+ * cooldown applied. */
+static uint64_t add_cooling_locked(warp_pool *p, const char *key, uint64_t now,
+                                   uint64_t min_cooldown_ms) {
+    purge_cooling_locked(p, now);
+    cooling_entry *c = NULL;
+    for (cooling_entry *it = p->cooling; it; it = it->next) {
+        if (strcmp(it->key, key) == 0) { c = it; break; }
     }
-    cooling_entry *c = calloc(1, sizeof(*c));
-    if (!c) return;
-    snprintf(c->key, sizeof(c->key), "%s", key);
-    c->until_ms = until;
-    c->next = p->cooling;
-    p->cooling = c;
+    if (!c) {
+        c = calloc(1, sizeof(*c));
+        if (!c) return min_cooldown_ms;
+        snprintf(c->key, sizeof(c->key), "%s", key);
+        c->strikes = 1;
+        c->next = p->cooling;
+        p->cooling = c;
+    } else if (c->last_retire_ms != 0 && now >= c->last_retire_ms &&
+               now - c->last_retire_ms <= EGRESS_STRIKE_WINDOW_MS && c->strikes > 0) {
+        c->strikes++;
+    } else {
+        c->strikes = 1;
+    }
+    c->last_retire_ms = now;
+    uint64_t eff = warp_cooldown_ms_for_strikes(p->cfg.cooldown_ms, p->cfg.cooldown_max_ms,
+                                                c->strikes);
+    if (eff < min_cooldown_ms) eff = min_cooldown_ms;
+    uint64_t until = (UINT64_MAX - now < eff) ? UINT64_MAX : now + eff;
+    if (until > c->until_ms) c->until_ms = until;
+    /* Cap retained strike memory: evict the oldest expired entry. */
+    int count = 0;
+    for (cooling_entry *it = p->cooling; it; it = it->next) count++;
+    while (count > EGRESS_COOLING_MAX) {
+        cooling_entry **victim = NULL;
+        uint64_t oldest = UINT64_MAX;
+        for (cooling_entry **cur = &p->cooling; *cur; cur = &(*cur)->next) {
+            if ((*cur)->until_ms <= now && (*cur)->last_retire_ms < oldest) {
+                oldest = (*cur)->last_retire_ms;
+                victim = cur;
+            }
+        }
+        if (!victim) break;
+        cooling_entry *v = *victim;
+        *victim = v->next;
+        free(v);
+        count--;
+    }
+    return eff;
 }
 
 static void sticky_evict_one_locked(warp_pool *p) {
@@ -257,20 +364,31 @@ static int desired_locked(warp_pool *p) {
 }
 
 /* Registration + tunnel + handshake + probe. Runs without the pool lock. */
-static warp_exit *make_exit(const char *stack, char *egress, size_t egcap, char *key,
-                            size_t keycap, int *retry_after, int *handshake_ms, char *err,
-                            size_t errlen) {
+static warp_exit *make_exit(const char *stack, int masque, char *egress, size_t egcap,
+                            char *key, size_t keycap, int *retry_after, int *handshake_ms,
+                            char *err, size_t errlen) {
     *retry_after = 0;
     if (handshake_ms) *handshake_ms = 0;
     warp_registration reg;
     int retry = 0;
     char local_err[256] = {0};
-    if (warp_register(&reg, &retry, local_err, sizeof(local_err)) < 0) {
-        *retry_after = retry;
-        set_err(err, errlen, "register: %s", local_err);
-        return NULL;
+    warp_exit *e = NULL;
+    if (masque) {
+        warp_masque_identity mid;
+        if (warp_masque_register(&reg, &mid, &retry, local_err, sizeof(local_err)) < 0) {
+            *retry_after = retry;
+            set_err(err, errlen, "register: %s", local_err);
+            return NULL;
+        }
+        e = warp_exit_create_masque(&reg, &mid, stack, local_err, sizeof(local_err));
+    } else {
+        if (warp_register(&reg, &retry, local_err, sizeof(local_err)) < 0) {
+            *retry_after = retry;
+            set_err(err, errlen, "register: %s", local_err);
+            return NULL;
+        }
+        e = warp_exit_create(&reg, stack, local_err, sizeof(local_err));
     }
-    warp_exit *e = warp_exit_create(&reg, stack, local_err, sizeof(local_err));
     if (!e) {
         set_err(err, errlen, "exit: %s", local_err);
         return NULL;
@@ -291,8 +409,13 @@ static warp_exit *make_exit(const char *stack, char *egress, size_t egcap, char 
     return e;
 }
 
+/* Retire an active entry (pool lock held). min_cooldown_ms is a floor
+ * (e.g. a Retry-After); the strike-escalated /64 cooldown may exceed it.
+ * When refs==0 the entry is unlinked and freed here — callers must not
+ * touch `en` after this call; the exit to destroy is returned via
+ * destroy_out. */
 static void pool_force_retire_entry_locked(warp_pool *p, pool_entry *en, int code,
-                                           const char *reason, uint64_t cool_until,
+                                           const char *reason, uint64_t min_cooldown_ms,
                                            warp_exit **destroy_out) {
     if (destroy_out) *destroy_out = NULL;
     if (!p || !en || !en->active) return;
@@ -302,9 +425,12 @@ static void pool_force_retire_entry_locked(warp_pool *p, pool_entry *en, int cod
     }
     if (!still || !en->active) return;
     uint64_t now = now_ms();
+    const char *rsn = reason ? reason : "unknown";
     if (p->active_count > 0) p->active_count--;
-    add_cooling_locked(p, en->key, cool_until);
-    record_retire_locked(p, en, code, reason ? reason : "unknown", now);
+    add_cooling_locked(p, en->key, now, min_cooldown_ms);
+    if (strcmp(rsn, "max_age") == 0 || strcmp(rsn, "max_leases") == 0)
+        p->proactive_rotations++;
+    record_retire_locked(p, en, code, rsn, now);
     if (en->refs == 0) {
         pool_entry **pp = &p->entries;
         while (*pp) {
@@ -315,6 +441,7 @@ static void pool_force_retire_entry_locked(warp_pool *p, pool_entry *en, int cod
             pp = &(*pp)->next;
         }
         if (destroy_out) *destroy_out = en->exit;
+        free(en);
     }
     pthread_cond_broadcast(&p->cond);
 }
@@ -323,11 +450,8 @@ static void pool_force_retire_entry(warp_pool *p, pool_entry *en, int code, cons
     if (!p || !en || !en->active) return;
     warp_exit *destroy = NULL;
     pthread_mutex_lock(&p->mu);
-    pool_force_retire_entry_locked(p, en, code, reason,
-                                   now_ms() + EGRESS_COOLDOWN_MS, &destroy);
-    int active = en->active;
+    pool_force_retire_entry_locked(p, en, code, reason, 0, &destroy);
     pthread_mutex_unlock(&p->mu);
-    (void)active;
     if (destroy) warp_exit_destroy(destroy);
 }
 
@@ -341,37 +465,53 @@ static void *health_worker(void *arg) {
         }
         uint64_t now = now_ms();
         pool_entry *en = NULL;
+        uint64_t next_due = UINT64_MAX;
         for (pool_entry *e = p->entries; e; e = e->next) {
-            if (e->active && (e->last_probe_ms == 0 ||
-                              now - e->last_probe_ms >= HEALTH_PROBE_INTERVAL_MS)) {
-                en = e;
-                break;
-            }
+            if (!e->active) continue;
+            uint64_t due = e->last_probe_ms == 0
+                               ? now
+                               : (UINT64_MAX - e->last_probe_ms < HEALTH_PROBE_INTERVAL_MS
+                                      ? UINT64_MAX
+                                      : e->last_probe_ms + HEALTH_PROBE_INTERVAL_MS);
+            if (due <= now && !en) en = e;
+            if (due < next_due) next_due = due;
         }
+        if (!en) {
+            /* Sleep until the next probe is due instead of busy-spinning on
+             * the mutex. Broadcasts (acquire/release/retire/insert/close)
+             * wake us early to recompute. */
+            uint64_t wait_until = next_due == UINT64_MAX ? now + 1000 : next_due;
+            wait_cond_until(p, wait_until);
+            pthread_mutex_unlock(&p->mu);
+            continue;
+        }
+        warp_exit *probe_exit = en->exit;
         pthread_mutex_unlock(&p->mu);
-        if (!en || !en->exit) continue;
+        if (!probe_exit) continue;
         char egress[128] = {0};
         char err[256] = {0};
         uint64_t probed_at = now_ms();
-        int rc = warp_exit_probe(en->exit, egress, sizeof(egress), 15000, err,
+        int rc = warp_exit_probe(probe_exit, egress, sizeof(egress), 15000, err,
                                  sizeof(err));
         pthread_mutex_lock(&p->mu);
         if (p->closed) {
             pthread_mutex_unlock(&p->mu);
             return NULL;
         }
+        /* Re-validate by pointer identity only: `en` may have been retired
+         * and freed while probing unlocked. */
         int alive = 0;
-        for (pool_entry *e = en; e; e = e->next) {
-            if (e == en) { alive = 1; break; }
+        for (pool_entry *e = p->entries; e; e = e->next) {
+            if (e == en && e->active && e->exit == probe_exit) { alive = 1; break; }
         }
-        if (alive && en->active) {
+        if (alive) {
+            en->last_probe_ms = probed_at;
             if (rc < 0) {
+                en->healthy = 0;
                 en->probe_failures++;
-                en->last_probe_ms = probed_at;
                 if (en->probe_failures >= HEALTH_PROBE_FAIL_THRESHOLD) {
                     warp_exit *destroy = NULL;
-                    pool_force_retire_entry_locked(p, en, 1, "health",
-                                                    now_ms() + EGRESS_COOLDOWN_MS, &destroy);
+                    pool_force_retire_entry_locked(p, en, 1, "health", 0, &destroy);
                     pthread_mutex_unlock(&p->mu);
                     if (destroy) warp_exit_destroy(destroy);
                     continue;
@@ -380,7 +520,27 @@ static void *health_worker(void *arg) {
                 en->healthy = 1;
                 en->probe_failures = 0;
                 en->consecutive_failures = 0;
-                en->last_probe_ms = probed_at;
+                if (egress[0]) {
+                    char newkey[128] = {0};
+                    warp_egress_key(egress, newkey, sizeof(newkey));
+                    if (strcmp(newkey, en->key) != 0) {
+                        int collide = has_cooling_key_locked(p, newkey, now_ms());
+                        for (pool_entry *o = p->entries; o && !collide; o = o->next) {
+                            if (o != en && o->active && strcmp(o->key, newkey) == 0)
+                                collide = 1;
+                        }
+                        if (collide) {
+                            warp_exit *destroy = NULL;
+                            pool_force_retire_entry_locked(p, en, 1, "egress_drift", 0,
+                                                            &destroy);
+                            pthread_mutex_unlock(&p->mu);
+                            if (destroy) warp_exit_destroy(destroy);
+                            continue;
+                        }
+                        snprintf(en->egress, sizeof(en->egress), "%s", egress);
+                        snprintf(en->key, sizeof(en->key), "%s", newkey);
+                    }
+                }
             }
         }
         pthread_mutex_unlock(&p->mu);
@@ -390,14 +550,39 @@ static void *health_worker(void *arg) {
 static void *pool_worker(void *arg) {
     warp_pool *p = arg;
     for (;;) {
+        warp_exit *proactive_destroy = NULL;
         pthread_mutex_lock(&p->mu);
         for (;;) {
             if (p->closed) {
                 pthread_mutex_unlock(&p->mu);
+                if (proactive_destroy) warp_exit_destroy(proactive_destroy);
                 return NULL;
             }
             uint64_t now = now_ms();
             purge_cooling_locked(p, now);
+            /* Proactive /64 rotation: retire the oldest exit past its age
+             * or lease budget, but never drain the last active exit. One
+             * exit per cycle (staggered), then fall through to refill. */
+            if (p->active_count > 1) {
+                pool_entry *cand = NULL;
+                const char *cand_reason = NULL;
+                uint64_t oldest = UINT64_MAX;
+                for (pool_entry *e = p->entries; e; e = e->next) {
+                    if (!e->active) continue;
+                    int due_age = e->rotate_after_ms != 0 && now >= e->rotate_after_ms;
+                    int due_leases = p->cfg.max_leases > 0 && e->leases >= p->cfg.max_leases;
+                    if ((due_age || due_leases) && e->created_ms < oldest) {
+                        oldest = e->created_ms;
+                        cand = e;
+                        cand_reason = due_age ? "max_age" : "max_leases";
+                    }
+                }
+                if (cand) {
+                    pool_force_retire_entry_locked(p, cand, 0, cand_reason, 0,
+                                                   &proactive_destroy);
+                    break;
+                }
+            }
             int want = desired_locked(p);
             if (p->active_count < want && now >= p->pause_until && !p->refilling) break;
             uint64_t deadline = now + 1000;
@@ -406,6 +591,7 @@ static void *pool_worker(void *arg) {
         }
         p->refilling = 1;
         pthread_mutex_unlock(&p->mu);
+        if (proactive_destroy) warp_exit_destroy(proactive_destroy);
 
         /* Jittered preload: stagger successive registrations. */
         int jitter = rand() % (REFILL_JITTER_MAX_MS + 1);
@@ -420,8 +606,8 @@ static void *pool_worker(void *arg) {
         char key[128] = {0};
         int retry = 0;
         int hs_ms = 0;
-        warp_exit *e = make_exit(p->stack, egress, sizeof(egress), key, sizeof(key), &retry,
-                                 &hs_ms, err, sizeof(err));
+        warp_exit *e = make_exit(p->stack, p->masque, egress, sizeof(egress), key,
+                                 sizeof(key), &retry, &hs_ms, err, sizeof(err));
 
         pthread_mutex_lock(&p->mu);
         p->refilling = 0;
@@ -452,6 +638,8 @@ static void *pool_worker(void *arg) {
                     memset(ent->windowed_errors, 0, sizeof(ent->windowed_errors));
                     ent->windowed_idx = 0;
                     ent->last_probe_ms = now;
+                    ent->leases = 0;
+                    ent->rotate_after_ms = compute_rotate_after(p, ent->id, now);
                     ent->next = p->entries;
                     p->entries = ent;
                     p->active_count++;
@@ -491,7 +679,8 @@ static void *pool_worker(void *arg) {
     }
 }
 
-warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errlen) {
+warp_pool *warp_pool_create_ex(int size, const char *stack, const warp_pool_config *cfg,
+                              char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     /* Seed the refill jitter RNG (single worker thread uses rand()). */
     srand((unsigned)(time(NULL) ^ ((uint64_t)getpid() << 8)));
@@ -528,6 +717,8 @@ warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errle
     p->size = size;
     p->preload = size / 2;
     if (p->preload < 1) p->preload = 1;
+    p->cfg = sanitize_pool_config(cfg);
+    p->masque = p->cfg.masque ? 1 : 0;
     p->started_ms = now_ms();
     /* windowed error rate initialization */
     p->windowed_error_head = 0;
@@ -542,8 +733,8 @@ warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errle
     uint64_t deadline = now_ms() + 90000;
     for (;;) {
         int retry = 0;
-        first = make_exit(p->stack, egress, sizeof(egress), key, sizeof(key), &retry,
-                          &first_hs_ms, local_err, sizeof(local_err));
+        first = make_exit(p->stack, p->masque, egress, sizeof(egress), key, sizeof(key),
+                           &retry, &first_hs_ms, local_err, sizeof(local_err));
         if (first) break;
         uint64_t now = now_ms();
         if (now >= deadline) {
@@ -589,6 +780,8 @@ warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errle
     memset(ent->windowed_errors, 0, sizeof(ent->windowed_errors));
     ent->windowed_idx = 0;
     ent->last_probe_ms = now_ms();
+    ent->leases = 0;
+    ent->rotate_after_ms = compute_rotate_after(p, ent->id, ent->created_ms);
     p->entries = ent;
     p->active_count = 1;
     p->exits_created = 1;
@@ -601,6 +794,11 @@ warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errle
         p->health_worker_started = 1;
     }
     return p;
+}
+
+warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errlen) {
+    warp_pool_config cfg = warp_pool_default_config();
+    return warp_pool_create_ex(size, stack, &cfg, err, errlen);
 }
 
 void warp_pool_destroy(warp_pool *p) {
@@ -676,11 +874,39 @@ static warp_exit *pool_acquire_impl(warp_pool *p, const char *sticky_key, int ti
             }
             if (st) st->last_used_ms = now_ms();
         } else if (n > 0) {
-            int idx = p->next % n;
-            p->next = (idx + 1) % n;
-            chosen = arr[idx];
+            /* Health-aware scoring: prefer the least-loaded, healthiest,
+             * least-error-prone exit; ties broken round-robin from p->next.
+             * Even when every exit is penalized, pick the least-bad one. */
+            uint64_t now2 = now_ms();
+            int start = p->next % n;
+            int best_idx = start;
+            int64_t best_score = INT64_MAX;
+            for (int k = 0; k < n; k++) {
+                int idx = (start + k) % n;
+                pool_entry *cand = arr[idx];
+                int win = (cand->window_start_ms == 0 ||
+                           now2 - cand->window_start_ms > WARP_WINDOWED_ERROR_WINDOW_MS)
+                              ? 0
+                              : cand->windowed_failures;
+                int64_t score = (int64_t)cand->refs * 100 +
+                                (int64_t)cand->probe_failures * 25 +
+                                (int64_t)cand->consecutive_failures * 25 +
+                                (int64_t)win * 10;
+                if (!cand->healthy) score += 500;
+                if (p->cfg.max_leases > 0 && cand->leases >= p->cfg.max_leases)
+                    score += 1000;
+                if (cand->rotate_after_ms != 0 && now2 >= cand->rotate_after_ms)
+                    score += 1000;
+                if (score < best_score) {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+            chosen = arr[best_idx];
+            p->next = (best_idx + 1) % n;
         }
         if (chosen) {
+            chosen->leases++;
             chosen->refs++;
             p->inflight++;
             warp_exit *e = chosen->exit;
@@ -771,25 +997,20 @@ void warp_pool_report(warp_pool *p, warp_exit *e, int http_status, const char *r
     char reason[32];
     snprintf(reason, sizeof(reason), "http_%d", http_status);
     int64_t ra = warp_parse_retry_after(retry_after);
-    uint64_t cool_until;
-    if (ra > 0) {
-        uint64_t ra_ms = (uint64_t)ra * 1000;
-        cool_until = ra_ms > EGRESS_COOLDOWN_MS ? now_ms() + ra_ms
-                                                : now_ms() + EGRESS_COOLDOWN_MS;
-    } else {
-        cool_until = now_ms() + EGRESS_COOLDOWN_MS;
-    }
+    /* Retry-After is a floor; the strike-escalated cooldown may exceed it. */
+    uint64_t min_cooldown_ms = ra > 0 ? (uint64_t)ra * 1000 : 0;
+    warp_exit *destroy = NULL;
     pthread_mutex_lock(&p->mu);
     pool_entry *en = NULL;
     for (pool_entry *it = p->entries; it; it = it->next) {
         if (it->exit == e) { en = it; break; }
     }
     if (en && en->active) {
-        char reasonbuf[32];
-        snprintf(reasonbuf, sizeof(reasonbuf), "http_%d", http_status);
-        pool_force_retire_entry_locked(p, en, http_status, reasonbuf, cool_until, NULL);
+        pool_force_retire_entry_locked(p, en, http_status, reason, min_cooldown_ms,
+                                       &destroy);
     }
     pthread_mutex_unlock(&p->mu);
+    if (destroy) warp_exit_destroy(destroy);
 }
 
 void warp_pool_retire(warp_pool *p, warp_exit *e, int code, const char *reason) {
@@ -844,8 +1065,7 @@ void warp_pool_note_status(warp_pool *p, warp_exit *e, int status, int failed) {
         }
         if (trigger_consec || trigger_window) {
             warp_exit *destroy = NULL;
-            pool_force_retire_entry_locked(p, en, 0, "http_error_spike",
-                                            now_ms() + EGRESS_COOLDOWN_MS, &destroy);
+            pool_force_retire_entry_locked(p, en, 0, "http_error_spike", 0, &destroy);
             pthread_mutex_unlock(&p->mu);
             if (destroy) warp_exit_destroy(destroy);
             return;
@@ -943,6 +1163,23 @@ void warp_pool_stats_get(warp_pool *p, warp_pool_stats *out) {
     out->bytes_down = p->bytes_down;
     out->retires = p->retires;
     out->exits_created = p->exits_created;
+    out->proactive_rotations = p->proactive_rotations;
+    out->rotate_after_ms = p->cfg.max_exit_age_ms;
+    out->max_leases = p->cfg.max_leases;
+    out->cooldown_ms = p->cfg.cooldown_ms;
+    out->cooldown_max_ms = p->cfg.cooldown_max_ms;
+    {
+        int distinct = 0;
+        for (pool_entry *en = p->entries; en; en = en->next) {
+            if (!en->active) continue;
+            int seen = 0;
+            for (pool_entry *o = p->entries; o && o != en; o = o->next) {
+                if (o->active && strcmp(o->key, en->key) == 0) { seen = 1; break; }
+            }
+            if (!seen) distinct++;
+        }
+        out->distinct_egress_64 = distinct;
+    }
     {
         uint64_t cutoff = now > WARP_WINDOWED_ERROR_WINDOW_MS
                               ? now - WARP_WINDOWED_ERROR_WINDOW_MS
@@ -994,6 +1231,12 @@ int warp_pool_get_exits(warp_pool *p, warp_pool_exit_info *out, int cap) {
                     ? 0
                     : en->windowed_failures;
         }
+        o->leases = en->leases;
+        o->rotate_in_ms = en->rotate_after_ms == 0
+                              ? -1
+                              : (en->rotate_after_ms > now
+                                     ? (int64_t)(en->rotate_after_ms - now)
+                                     : -(int64_t)(now - en->rotate_after_ms));
         o->retire_code = en->retire_code;
         snprintf(o->retire_reason, sizeof(o->retire_reason), "%s", en->retire_reason);
         if (en->retired_ms)
@@ -1091,16 +1334,8 @@ int warp_pool_retire_index(warp_pool *p, int index, const char *reason) {
         pthread_mutex_unlock(&p->mu);
         return -1;
     }
-    uint64_t now = now_ms();
-    if (p->active_count > 0) p->active_count--;
-    add_cooling_locked(p, en->key, now + EGRESS_COOLDOWN_MS);
-    record_retire_locked(p, en, 0, (reason && *reason) ? reason : "admin", now);
-    if (en->refs == 0) {
-        *pp = en->next;
-        destroy = en->exit;
-        free(en);
-    }
-    pthread_cond_broadcast(&p->cond);
+    pool_force_retire_entry_locked(p, en, 0, (reason && *reason) ? reason : "admin", 0,
+                                   &destroy);
     pthread_mutex_unlock(&p->mu);
     if (destroy) warp_exit_destroy(destroy);
     rc = 1;

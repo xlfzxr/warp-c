@@ -4,12 +4,17 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 BSL="${BORINGSSL_DIR:-"$(cd "$(dirname "$0")" && pwd)/vendor/boringssl"}"
-CC="${CC:-clang}"
-CXX="${CXX:-clang++}"
+CC="${CC:-$(command -v clang || command -v cc || command -v gcc)}"
+CXX="${CXX:-$(command -v clang++ || command -v c++)}"
 
 if [ ! -f "$BSL/include/openssl/ssl.h" ] || [ ! -f "$BSL/lib/libssl.a" ] || \
    [ ! -f "$BSL/lib/libcrypto.a" ]; then
   echo "BoringSSL vendor not found at $BSL" >&2
+  exit 1
+fi
+
+if [ ! -f "${PREFIX:-/data/data/com.termux/files/usr}/include/nghttp2/nghttp2.h" ]; then
+  echo "nghttp2 headers not found (run: pkg install libnghttp2)" >&2
   exit 1
 fi
 
@@ -53,10 +58,10 @@ link_bin() {
     *android*) pthread_lib="" ;;
   esac
   # shellcheck disable=SC2086 # pthread_lib intentionally unquoted (may be empty)
-  "$CXX" -O2 "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" $pthread_lib -lm -o "$out"
+  "$CXX" -O2 "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" -lnghttp2 $pthread_lib -lm -o "$out"
 }
 
-CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/api.c"
+CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/masque.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/anthropic.c src/api.c"
 CORE_OBJS=" build/embedded_assets.o"
 build_obj build/embedded_assets.c build/embedded_assets.o
 for s in $CORE_SRCS; do
@@ -91,6 +96,26 @@ elif [ "$TARGET" = "test_pool_rotate" ]; then
   build_obj test/test_pool_rotate.c build/test_pool_rotate.o
   link_bin build/test_pool_rotate build/test_pool_rotate.o $CORE_OBJS
   echo "built: build/test_pool_rotate"
+elif [ "$TARGET" = "test_rotation" ]; then
+  build_obj test/test_rotation.c build/test_rotation.o
+  link_bin build/test_rotation build/test_rotation.o $CORE_OBJS
+  echo "built: build/test_rotation"
+elif [ "$TARGET" = "test_masque" ]; then
+  build_obj test/test_masque.c build/test_masque.o
+  link_bin build/test_masque build/test_masque.o build/masque.o build/util.o build/reg.o build/json.o build/resolve.o build/tls_http.o
+  echo "built: build/test_masque"
+elif [ "$TARGET" = "test_anthropic" ]; then
+  build_obj test/test_anthropic.c build/test_anthropic.o
+  link_bin build/test_anthropic build/test_anthropic.o build/anthropic.o build/json.o build/util.o
+  echo "built: build/test_anthropic"
+elif [ "$TARGET" = "test_failover" ]; then
+  build_obj test/test_failover.c build/test_failover.o
+  link_bin build/test_failover build/test_failover.o $CORE_OBJS
+  echo "built: build/test_failover"
+elif [ "$TARGET" = "test_shape_tools" ]; then
+  build_obj test/test_shape_tools.c build/test_shape_tools.o
+  link_bin build/test_shape_tools build/test_shape_tools.o $CORE_OBJS
+  echo "built: build/test_shape_tools"
 elif [ "$TARGET" = "warp-c" ]; then
   build_obj src/main.c build/main.o
   link_bin build/warp-c $CORE_OBJS build/main.o

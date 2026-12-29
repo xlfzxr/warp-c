@@ -25,7 +25,7 @@ int main(void) {
     warp_pool_snapshot_get(p, &s);
     if (s.egress_count) snprintf(old_egress, sizeof(old_egress), "%s", s.egress[0]);
     printf("acquired exit (penalizing 429)...\n");
-    warp_pool_report(p, e, 429);
+    warp_pool_report(p, e, 429, NULL);
     warp_pool_release(p, e);
     warp_pool_snapshot_get(p, &s);
     printf("after report active=%d cooling=%d\n", s.active, s.cooling);

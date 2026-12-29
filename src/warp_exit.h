@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "masque.h"
 #include "reg.h"
 #include "tcp.h"
 #include "tls_http.h"
@@ -20,6 +21,11 @@ enum {
 /* stack: "ipv6" (default), "ipv4" or "dual". */
 warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, char *err,
                             size_t errlen);
+/* Same as warp_exit_create, but the tunnel is a MASQUE CONNECT-IP HTTP/2
+ * stream instead of WireGuard over UDP. */
+warp_exit *warp_exit_create_masque(const warp_registration *reg,
+                                    const warp_masque_identity *masque,
+                                    const char *stack, char *err, size_t errlen);
 void warp_exit_destroy(warp_exit *e);
 
 /* Wait until the WireGuard handshake completes (rotating endpoints on timeout). */
@@ -50,6 +56,8 @@ int warp_exit_probe(warp_exit *e, char *egress, size_t egress_cap, int timeout_m
                     size_t errlen);
 
 const char *warp_exit_endpoint(const warp_exit *e);
+/* Last recorded error (e.g. handshake failure across endpoints); "" if none. */
+const char *warp_exit_error(const warp_exit *e);
 int warp_exit_handshakes(const warp_exit *e);
 int warp_exit_stack(const warp_exit *e);
 

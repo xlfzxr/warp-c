@@ -248,10 +248,15 @@ static void handle_stats(warp_pool *pool, int fd) {
                "\"inflight\":%d,\"sticky\":%d,\"requests\":%" PRIu64
                ",\"failed_requests\":%" PRIu64 ",\"bytes_up\":%" PRIu64
                ",\"bytes_down\":%" PRIu64 ",\"retires\":%" PRIu64
-               ",\"exits_created\":%" PRIu64 ",\"windowed_errors\":%" PRIu64 "}\n",
+               ",\"exits_created\":%" PRIu64 ",\"windowed_errors\":%" PRIu64
+               ",\"proactive_rotations\":%" PRIu64 ",\"distinct_egress_64\":%d"
+               ",\"rotate_after_ms\":%" PRIu64 ",\"max_leases\":%d"
+               ",\"cooldown_ms\":%" PRIu64 ",\"cooldown_max_ms\":%" PRIu64 "}\n",
                st.size, st.preload, st.active, st.standby, st.cooling, st.inflight,
                st.sticky, st.requests, st.failed_requests, st.bytes_up, st.bytes_down,
-               st.retires, st.exits_created, st.windowed_errors);
+               st.retires, st.exits_created, st.windowed_errors, st.proactive_rotations,
+               st.distinct_egress_64, st.rotate_after_ms, st.max_leases, st.cooldown_ms,
+               st.cooldown_max_ms);
     if (b.oom)
         send_response(fd, 500, "Internal Server Error", "{\"error\":\"oom\"}\n", NULL);
     else
@@ -291,10 +296,11 @@ static void handle_exits(warp_pool *pool, int fd) {
         sb_append_json_str(&b, e->retire_reason);
         sb_appendf(&b, ",\"retired_age_ms\":%" PRIu64 ",\"healthy\":%s,"
                    "\"probe_failures\":%d,\"last_probe_ms\":%" PRIu64
-                   ",\"consecutive_failures\":%d,\"windowed_errors\":%d}",
+                   ",\"consecutive_failures\":%d,\"windowed_errors\":%d"
+                   ",\"leases\":%d,\"rotate_in_ms\":%" PRId64 "}",
                    e->retired_age_ms, e->healthy ? "true" : "false",
                    e->probe_failures, e->last_probe_ms, e->consecutive_failures,
-                   e->windowed_errors);
+                   e->windowed_errors, e->leases, e->rotate_in_ms);
     }
     sb_append(&b, "],\"recent_retires\":[");
     for (int i = 0; i < nr; i++) {

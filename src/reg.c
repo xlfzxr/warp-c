@@ -107,6 +107,13 @@ static int do_json(const char *method, const char *path, const char *token,
     return -1;
 }
 
+int warp_api_json(const char *method, const char *path, const char *token,
+                   const char *body, size_t body_len, int *status_out,
+                   char **resp_body, int *retry_after_sec, char *err, size_t errlen) {
+    return do_json(method, path, token, body, body_len, status_out, resp_body,
+                    retry_after_sec, err, errlen);
+}
+
 static int endpoint_port_present(const int *ports, int count, int port) {
     for (int i = 0; i < count; i++)
         if (ports[i] == port) return 1;

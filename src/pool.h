@@ -25,6 +25,20 @@ typedef struct {
     char egress[WARP_POOL_MAX_SIZE][128];
 } warp_pool_snapshot;
 
+/* Rotation/stability policy for egress exits. A zero cooldown_ms disables
+ * the base cooldown; cooldown_max_ms==0 means "no cap"; max_leases==0 and
+ * max_exit_age_ms==0 disable those proactive rotation triggers. Passing
+ * NULL to warp_pool_create_ex selects warp_pool_default_config(). */
+typedef struct {
+    uint64_t max_exit_age_ms;    /* proactive retire after this age (+jitter) */
+    int max_leases;              /* proactive retire after this many leases */
+    uint64_t cooldown_ms;        /* base /64 cooldown on retire */
+    uint64_t cooldown_max_ms;    /* cap for strike-escalated cooldown; 0 = uncapped */
+    int masque;                  /* 1 = MASQUE CONNECT-IP over HTTP/2 exits */
+} warp_pool_config;
+
+warp_pool_config warp_pool_default_config(void);
+
 typedef struct {
     uint64_t uptime_ms;
     char stack[16];
@@ -42,6 +56,12 @@ typedef struct {
     uint64_t retires;
     uint64_t exits_created;
     uint64_t windowed_errors;
+    uint64_t proactive_rotations;
+    int distinct_egress_64;
+    uint64_t rotate_after_ms;
+    int max_leases;
+    uint64_t cooldown_ms;
+    uint64_t cooldown_max_ms;
 } warp_pool_stats;
 
 typedef struct {
@@ -64,6 +84,8 @@ typedef struct {
     uint64_t last_probe_ms;
     int consecutive_failures;
     int windowed_errors; /* failures within WARP_WINDOWED_ERROR_WINDOW_MS */
+    int leases;          /* successful acquires served by this exit */
+    int64_t rotate_in_ms; /* ms until proactive age rotation; -1 if disabled */
 } warp_pool_exit_info;
 
 typedef struct {
@@ -84,10 +106,23 @@ typedef struct {
 /* Creates a pool with one ready exit (registration + handshake + probe) and
  * preloads the rest in the background. stack: "ipv6" (default), "ipv4", "dual". */
 warp_pool *warp_pool_create(int size, const char *stack, char *err, size_t errlen);
+/* Same as warp_pool_create but with an explicit rotation policy (NULL =
+ * defaults). */
+warp_pool *warp_pool_create_ex(int size, const char *stack, const warp_pool_config *cfg,
+                              char *err, size_t errlen);
 void warp_pool_destroy(warp_pool *p);
 
-/* Round-robin lease of an active exit; ref-counted so exits are only destroyed
- * once every lease is released. */
+/* Egress rotation key: IPv6 egresses are masked to their /64 block
+ * ("<net>/64"), anything else passes through as "<egress>/32". Returns 1
+ * for an IPv6 /64 key, 0 otherwise, -1 on bad arguments. */
+int warp_egress_key(const char *egress, char *key, size_t cap);
+/* Strike-escalated cooldown: strikes>=1 -> base << (strikes-1), capped at
+ * max_ms when max_ms>0 (0 = uncapped). Overflow-safe; base 0 -> 0. */
+uint64_t warp_cooldown_ms_for_strikes(uint64_t base_ms, uint64_t max_ms, int strikes);
+
+/* Lease of an active exit, chosen by health/age/lease scoring (ties broken
+ * round-robin); ref-counted so exits are only destroyed once every lease is
+ * released. */
 warp_exit *warp_pool_acquire(warp_pool *p, int timeout_ms, char *err, size_t errlen);
 /* Sticky lease: the same non-empty key reuses the same active exit until that
  * exit is retired (e.g. 429/403), then transparently rebinds to a fresh one. */

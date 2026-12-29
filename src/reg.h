@@ -26,4 +26,10 @@ typedef struct {
  * *retry_after_sec (if non-NULL) to the Cloudflare requested pause. */
 int warp_register(warp_registration *out, int *retry_after_sec, char *err, size_t errlen);
 
+/* Send one JSON request to the Cloudflare WARP API (same retry/rate-limit
+ * handling as registration). Used for MASQUE key enrollment. */
+int warp_api_json(const char *method, const char *path, const char *token,
+                   const char *body, size_t body_len, int *status_out,
+                   char **resp_body, int *retry_after_sec, char *err, size_t errlen);
+
 #endif

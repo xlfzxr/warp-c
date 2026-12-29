@@ -336,3 +336,42 @@ int json_obj_bool(const json_value *obj, const char *key, int fallback) {
     if (!v || v->type != JSON_BOOL) return fallback;
     return v->boolean;
 }
+
+int json_obj_set_str(json_value *obj, const char *key, const char *value) {
+    if (!obj || obj->type != JSON_OBJ || !key) return -1;
+    json_value *nv = calloc(1, sizeof(*nv));
+    if (!nv) return -1;
+    nv->type = JSON_STR;
+    nv->str = strdup(value ? value : "");
+    if (!nv->str) {
+        free(nv);
+        return -1;
+    }
+    for (size_t i = 0; i < obj->count; i++) {
+        if (strcmp(obj->keys[i], key) == 0) {
+            json_free(obj->vals[i]);
+            obj->vals[i] = nv;
+            return 0;
+        }
+    }
+    char **nk = realloc(obj->keys, (obj->count + 1) * sizeof(*nk));
+    if (!nk) {
+        json_free(nv);
+        return -1;
+    }
+    obj->keys = nk;
+    json_value **nvls = realloc(obj->vals, (obj->count + 1) * sizeof(*nvls));
+    if (!nvls) {
+        json_free(nv);
+        return -1;
+    }
+    obj->vals = nvls;
+    obj->keys[obj->count] = strdup(key);
+    if (!obj->keys[obj->count]) {
+        json_free(nv);
+        return -1;
+    }
+    obj->vals[obj->count] = nv;
+    obj->count++;
+    return 0;
+}

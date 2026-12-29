@@ -36,6 +36,8 @@ struct warp_exit {
     int has_v6;
 
     wg_state *wg;
+    warp_masque *masque;
+    int is_masque;
     int udp_fd;
     int endpoint_index;
     struct sockaddr_storage peer_addr;
@@ -56,6 +58,11 @@ struct warp_exit {
     uint64_t session_ms;
     char last_error[256];
 };
+
+static int exit_tunnel_ready_locked(const warp_exit *e) {
+    if (e->is_masque) return e->masque && !e->failed;
+    return e->wg && wg_has_session(e->wg);
+}
 
 static void set_err(char *err, size_t errlen, const char *fmt, ...) {
     if (!err || errlen == 0) return;
@@ -172,10 +179,61 @@ static int switch_endpoint(warp_exit *e) {
     return 1;
 }
 
+/* Endpoint priority: 0 = literal :2408 (Cloudflare's primary WireGuard port),
+ * 1 = other literal ports (500/1701/4500 — frequently dead or blocked),
+ * 2 = hostnames (need DNS, can stall). Registration returns the 15 endpoints
+ * in random order; without prioritization a dead :500 entry first burns the
+ * whole handshake window (~6s per endpoint) before a working :2408 is reached. */
+static int endpoint_priority(const char *ep) {
+    if (!ep || !*ep) return 2;
+    const char *colon;
+    if (ep[0] == '[') {
+        const char *close = strchr(ep, ']');
+        if (!close) return 2;
+        colon = close;
+        if (colon[1] != ':') return 2;
+        colon += 1;
+    } else {
+        colon = strrchr(ep, ':');
+        if (!colon) return 2; /* bare hostname */
+    }
+    const char *p = colon + 1;
+    if (*p < '0' || *p > '9') return 2;
+    int port = 0;
+    while (*p >= '0' && *p <= '9') {
+        port = port * 10 + (*p - '0');
+        p++;
+    }
+    if (*p != 0) return 2;
+    return port == 2408 ? 0 : 1;
+}
+
+/* Stable insertion sort of reg->endpoints by endpoint_priority. */
+static void prioritize_endpoints(warp_registration *reg) {
+    for (int i = 1; i < reg->endpoint_count; i++) {
+        char tmp[sizeof(reg->endpoints[0])];
+        snprintf(tmp, sizeof(tmp), "%s", reg->endpoints[i]);
+        int pri = endpoint_priority(tmp);
+        int j = i - 1;
+        while (j >= 0 && endpoint_priority(reg->endpoints[j]) > pri) {
+            snprintf(reg->endpoints[j + 1], sizeof(reg->endpoints[0]), "%s",
+                     reg->endpoints[j]);
+            j--;
+        }
+        snprintf(reg->endpoints[j + 1], sizeof(reg->endpoints[0]), "%s", tmp);
+    }
+}
+
 /* ---------------- tunnel send / WG glue ---------------- */
 
 static int tcp_send_cb(void *ctx, const uint8_t *pkt, size_t len) {
     warp_exit *e = ctx;
+    if (e->is_masque) {
+        char merr[128];
+        if (!e->masque) return -1;
+        return warp_masque_send_packet(e->masque, pkt, len, merr, sizeof(merr)) == 0 ? 0
+                                                                                     : -1;
+    }
     if (e->udp_fd < 0 || !wg_has_session(e->wg)) return -1;
     uint8_t out[2048 + 64];
     if (len + 64 > sizeof(out)) return -1;
@@ -187,6 +245,12 @@ static int tcp_send_cb(void *ctx, const uint8_t *pkt, size_t len) {
 }
 
 static int exit_wg_recv(void *ctx, const uint8_t *packet, size_t len) {
+    warp_exit *e = ctx;
+    warp_tcp_input(&e->tcp, packet, len, now_ms());
+    return 0;
+}
+
+static int exit_masque_recv(void *ctx, const uint8_t *packet, size_t len) {
     warp_exit *e = ctx;
     warp_tcp_input(&e->tcp, packet, len, now_ms());
     return 0;
@@ -228,6 +292,7 @@ static void handle_udp_packet(warp_exit *e, const uint8_t *buf, size_t len, uint
 
 static void process_timers(warp_exit *e, uint64_t now) {
     if (e->failed) return;
+    if (e->is_masque) return;
     uint64_t hs_last = wg_handshake_last_sent(e->wg);
     int have_session = wg_has_session(e->wg);
     if (!have_session) {
@@ -276,6 +341,7 @@ static void process_timers(warp_exit *e, uint64_t now) {
 
 static int next_timer_ms(warp_exit *e, uint64_t now) {
     if (e->failed) return -1;
+    if (e->is_masque) return -1;
     uint64_t hs_last = wg_handshake_last_sent(e->wg);
     uint64_t due = 0;
     int has = 0;
@@ -325,12 +391,14 @@ static void *io_thread(void *arg) {
         int timeout = 1000;
         if (tcp_next >= 0 && tcp_next < timeout) timeout = tcp_next;
         if (wg_next >= 0 && wg_next < timeout) timeout = wg_next;
+        int is_masque = e->is_masque;
         int udp_fd = e->udp_fd;
+        int net_fd = is_masque ? warp_masque_fd(e->masque) : udp_fd;
         int wake_rd = e->wake_pipe[0];
         pthread_mutex_unlock(&e->mu);
 
         struct pollfd pfds[2];
-        pfds[0].fd = udp_fd;
+        pfds[0].fd = net_fd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         pfds[1].fd = wake_rd;
@@ -349,7 +417,19 @@ static void *io_thread(void *arg) {
             while (read(wake_rd, tmp, sizeof(tmp)) > 0) {
             }
         }
-        if (udp_fd >= 0 && e->udp_fd == udp_fd && (pfds[0].revents & POLLIN)) {
+        if (is_masque) {
+            if (net_fd >= 0 && e->masque &&
+                (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                char merr[256] = {0};
+                if (warp_masque_read(e->masque, exit_masque_recv, e, merr,
+                                      sizeof(merr)) < 0) {
+                    e->failed = 1;
+                    snprintf(e->last_error, sizeof(e->last_error), "%s",
+                             merr[0] ? merr : "MASQUE tunnel failed");
+                    pthread_cond_broadcast(&e->cond);
+                }
+            }
+        } else if (udp_fd >= 0 && e->udp_fd == udp_fd && (pfds[0].revents & POLLIN)) {
             for (;;) {
                 uint8_t buf[4096];
                 ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0, NULL, NULL);
@@ -364,8 +444,9 @@ static void *io_thread(void *arg) {
 
 /* ---------------- public API ---------------- */
 
-warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, char *err,
-                            size_t errlen) {
+static warp_exit *warp_exit_create_ex(const warp_registration *reg,
+                                       const warp_masque_identity *masque,
+                                       const char *stack, char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (!reg) {
         set_err(err, errlen, "no registration");
@@ -380,6 +461,7 @@ warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, cha
     e->wake_pipe[0] = -1;
     e->wake_pipe[1] = -1;
     e->reg = *reg;
+    prioritize_endpoints(&e->reg);
 
     int st = WARP_STACK_V6;
     if (stack && *stack) {
@@ -434,21 +516,35 @@ warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, cha
     set_nonblocking(e->wake_pipe[0]);
     set_nonblocking(e->wake_pipe[1]);
 
-    e->wg = wg_new(reg->private_key, reg->peer_public_key);
-    if (!e->wg) {
-        set_err(err, errlen, "failed to initialize WireGuard state");
-        close(e->wake_pipe[0]);
-        close(e->wake_pipe[1]);
-        pthread_cond_destroy(&e->cond);
-        pthread_mutex_destroy(&e->mu);
-        free(e);
-        return NULL;
+    if (masque) {
+        e->is_masque = 1;
+        e->masque = warp_masque_connect(masque, err, errlen);
+        if (!e->masque) {
+            close(e->wake_pipe[0]);
+            close(e->wake_pipe[1]);
+            pthread_cond_destroy(&e->cond);
+            pthread_mutex_destroy(&e->mu);
+            free(e);
+            return NULL;
+        }
+        snprintf(e->endpoint, sizeof(e->endpoint), "%s", warp_masque_endpoint(e->masque));
+    } else {
+        e->wg = wg_new(reg->private_key, reg->peer_public_key);
+        if (!e->wg) {
+            set_err(err, errlen, "failed to initialize WireGuard state");
+            close(e->wake_pipe[0]);
+            close(e->wake_pipe[1]);
+            pthread_cond_destroy(&e->cond);
+            pthread_mutex_destroy(&e->mu);
+            free(e);
+            return NULL;
+        }
+        wg_set_recv_cb(e->wg, exit_wg_recv, e);
     }
-    wg_set_recv_cb(e->wg, exit_wg_recv, e);
     warp_tcp_stack_init(&e->tcp, tcp_send_cb, e, &e->mu, &e->cond,
                         use_v4 ? e->local_v4 : NULL, use_v6 ? e->local_v6 : NULL, 1280);
 
-    if (open_endpoint(e) < 0) {
+    if (!masque && open_endpoint(e) < 0) {
         set_err(err, errlen, "no usable WARP endpoint in registration");
         wg_free(e->wg);
         close(e->wake_pipe[0]);
@@ -463,7 +559,11 @@ warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, cha
     if (pthread_create(&e->thread, NULL, io_thread, e) != 0) {
         set_err(err, errlen, "failed to start IO thread");
         if (e->udp_fd >= 0) close(e->udp_fd);
-        wg_free(e->wg);
+        if (e->is_masque) {
+            warp_masque_close(e->masque);
+        } else {
+            wg_free(e->wg);
+        }
         close(e->wake_pipe[0]);
         close(e->wake_pipe[1]);
         pthread_cond_destroy(&e->cond);
@@ -473,6 +573,21 @@ warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, cha
     }
     e->started = 1;
     return e;
+}
+
+warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, char *err,
+                            size_t errlen) {
+    return warp_exit_create_ex(reg, NULL, stack, err, errlen);
+}
+
+warp_exit *warp_exit_create_masque(const warp_registration *reg,
+                                    const warp_masque_identity *masque,
+                                    const char *stack, char *err, size_t errlen) {
+    if (!masque) {
+        set_err(err, errlen, "no MASQUE identity");
+        return NULL;
+    }
+    return warp_exit_create_ex(reg, masque, stack, err, errlen);
 }
 
 void warp_exit_destroy(warp_exit *e) {
@@ -492,7 +607,14 @@ void warp_exit_destroy(warp_exit *e) {
         close(e->udp_fd);
         e->udp_fd = -1;
     }
-    wg_free(e->wg);
+    if (e->is_masque) {
+        if (e->masque) {
+            warp_masque_close(e->masque);
+            e->masque = NULL;
+        }
+    } else {
+        wg_free(e->wg);
+    }
     pthread_mutex_unlock(&e->mu);
     if (e->wake_pipe[0] >= 0) close(e->wake_pipe[0]);
     if (e->wake_pipe[1] >= 0) close(e->wake_pipe[1]);
@@ -506,6 +628,11 @@ int warp_exit_wait_ready(warp_exit *e, int timeout_ms) {
     uint64_t timeout = timeout_ms > 0 ? (uint64_t)timeout_ms : 30000;
     uint64_t deadline = now_ms() + timeout;
     pthread_mutex_lock(&e->mu);
+    if (e->is_masque) {
+        int ok = e->masque && !e->failed;
+        pthread_mutex_unlock(&e->mu);
+        return ok ? 0 : -1;
+    }
     while (!wg_has_session(e->wg) && !e->failed) {
         uint64_t now = now_ms();
         if (now >= deadline) {
@@ -522,7 +649,8 @@ int warp_exit_wait_ready(warp_exit *e, int timeout_ms) {
 int warp_exit_is_ready(warp_exit *e) {
     if (!e) return 0;
     pthread_mutex_lock(&e->mu);
-    int ok = wg_has_session(e->wg) && !e->failed;
+    int ok = e->is_masque ? (e->masque && !e->failed)
+                           : (wg_has_session(e->wg) && !e->failed);
     pthread_mutex_unlock(&e->mu);
     return ok;
 }
@@ -554,7 +682,7 @@ static int tunnel_dns_query(warp_exit *e, const char *host, int want_family,
     }
     pthread_mutex_lock(&e->mu);
     int rc = -1;
-    if (!wg_has_session(e->wg)) {
+    if (!exit_tunnel_ready_locked(e)) {
         set_err(err, errlen, "WARP tunnel not ready");
     } else {
         int terr = 0;
@@ -662,7 +790,7 @@ warp_tcp_conn *warp_exit_tcp_connect(warp_exit *e, const char *host, uint16_t po
         return NULL;
     }
     pthread_mutex_lock(&e->mu);
-    if (!wg_has_session(e->wg)) {
+    if (!exit_tunnel_ready_locked(e)) {
         pthread_mutex_unlock(&e->mu);
         set_err(err, errlen, "WARP tunnel not ready");
         return NULL;
@@ -825,6 +953,11 @@ int warp_exit_probe(warp_exit *e, char *egress, size_t egress_cap, int timeout_m
     }
     set_err(err, errlen, "WARP probe failed: %s", local_err[0] ? local_err : "no target");
     return -1;
+}
+
+const char *warp_exit_error(const warp_exit *e) {
+    if (!e) return "";
+    return e->last_error;
 }
 
 const char *warp_exit_endpoint(const warp_exit *e) { return e ? e->endpoint : ""; }

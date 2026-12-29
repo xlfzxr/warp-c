@@ -31,5 +31,7 @@ const json_value *json_arr_get(const json_value *arr, size_t index);
 const char *json_obj_str(const json_value *obj, const char *key);
 long json_obj_int(const json_value *obj, const char *key, long fallback);
 int json_obj_bool(const json_value *obj, const char *key, int fallback);
+/* Replace obj[key] with a string value (adds the key when absent). Returns 0 on success. */
+int json_obj_set_str(json_value *obj, const char *key, const char *value);
 
 #endif

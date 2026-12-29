@@ -2,7 +2,8 @@
 
 Status: Dec 29 2026. Goal: evolve `warp-c` from a working WARP egress-rotator
 into a robust local egress gateway for automation (Blood Browser CDP contexts,
-CLI tools, `opencode2api`) without root/TUN.
+CLI tools) without root/TUN. `warp-c` is standalone: its BoringSSL lives in
+`vendor/boringssl` and it has no dependency on any other local project.
 
 ## Baseline (done)
 
@@ -94,6 +95,14 @@ via TCP DNS to 2606:4700:4700::1111 / 1.1.1.1); stack validation done
 egress; `test_dns` 34 offline+live checks pass). Live verification:
 `socks --dns-mode doh` (port 1181) and `socks --dns-tunnel` (port 1182)
 both serve curl through WARP egress with /stats requests=1 failed=0.
+Rotation-stability addendum (Dec 29 2026): proactive age/lease rotation
+(`--rotate-after-sec` default 1800s, `--rotate-max-leases`), strike-escalated
+/64 cooldown (`--egress-cooldown-sec` 120s doubling per repeat retire within
+1h, capped by `--egress-cooldown-max-sec` 1800s), health-aware acquire
+scoring, cond-wait health worker with `healthy` clearing + egress-drift
+retire. Observability: `proactive_rotations`, `distinct_egress_64` in /stats;
+`leases`, `rotate_in_ms` in /exits. Offline `test_rotation` covers /64
+masking + cooldown math.
 
 Problem: exit health is only probed at creation; retirement relies on SOCKS
 sniff of 429/403; hostname resolution depends on Termux/glibc DNS quirks.
@@ -130,8 +139,10 @@ Files: `src/warp_exit.c`, `src/pool.c`, new `src/resolve.c/.h` if needed.
 
 ## Phase 5 — Stretch (P2+, only if a concrete need appears)
 
-- MASQUE/HTTP3 fallback when UDP WireGuard is blocked: requires a QUIC/HTTP3
-  stack — high effort, defer unless WARP UDP becomes blocked in practice.
+- MASQUE: CONNECT-IP over HTTP/2 (TLS 443, `cf-connect-proto: cf-connect-ip`)
+  implemented in `src/masque.c`, `warp_exit_create_masque()`, and
+  `warp-c masque-trace`. HTTP/3 (QUIC) still not implemented; defer unless
+  needed.
 - System VPN/TUN: not feasible on Termux without root; would require Android
   `VpnService` app wrapper — separate project.
 - Account tier management (WARP+/Zero Trust): not needed for current rotation

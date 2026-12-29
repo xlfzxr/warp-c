@@ -1,8 +1,9 @@
 # warp-c
 
-Port of the `opencode2api/internal/warp` subsystem to pure C with vendored
-BoringSSL (from `~/MITM-OC/native/vendor/boringssl`). No root, no TUN: userspace
-WireGuard over UDP plus a minimal outbound TCP/IP stack inside the tunnel.
+Standalone pure C Cloudflare WARP client with its own vendored BoringSSL
+(`vendor/boringssl`, a local copy — no external project or symlink required).
+No root, no TUN: userspace WireGuard over UDP (and MASQUE over HTTP/2 TLS)
+plus a minimal outbound TCP/IP stack inside the tunnel.
 
 ## Components
 
@@ -11,11 +12,25 @@ WireGuard over UDP plus a minimal outbound TCP/IP stack inside the tunnel.
 - `src/tls_http.c` — BoringSSL TLS + HTTP/1.1 client over a pluggable byte
   transport (direct TCP or tunneled TCP).
 - `src/reg.c` — Cloudflare WARP registration (`POST /reg`, `PATCH`, `GET`).
+- `src/shape.c` — request shaping for the upstream v2 client: golden system
+  prompt, canonical session ids, and the golden v2 tool set. Client tools are
+  mapped onto the 12 official tools (`bash`→`shell`, `web_search`→`websearch`,
+  `web_fetch`→`webfetch`, `task`→`subagent`, `ask`→`question`, ... case and
+  `_`/`-` insensitive); unmappable tools are dropped. Covered by
+  `test/test_shape_tools.c`.
 - `src/tcp.c` — minimal userspace IPv6/IPv4 TCP stack (active open, MSS option,
   retransmit, OOO reassembly, window updates, half-close).
-- `src/warp_exit.c` — one IO thread per exit owning UDP socket, WG state, TCP
-  stack; endpoint rotation, keepalive/rekey timers, probe via
-  `https://1.1.1.1/cdn-cgi/trace`.
+- `src/masque.c` — MASQUE CONNECT-IP client for Cloudflare WARP over HTTP/2:
+  ECDSA P-256 key generation + self-signed certificate, `PATCH /reg/<id>`
+  enrollment (`key_type: secp256r1`, `tunnel_type: masque`), TLS 1.2/1.3 with
+  SNI `consumer-masque.cloudflareclient.com` + ALPN `h2`, endpoint public-key
+  pinning, nghttp2 HTTP/2 `CONNECT` (`cf-connect-proto: cf-connect-ip`), QUIC
+  varint + RFC 9297/9484 capsule framing (DATA capsule type 0 carries one IP
+  packet).
+- `src/warp_exit.c` — one IO thread per exit owning the tunnel transport
+  (WireGuard UDP socket or MASQUE HTTP/2 stream) and TCP stack; endpoint
+  rotation, keepalive/rekey timers, probe via `https://1.1.1.1/cdn-cgi/trace`.
+  `warp_exit_create()` = WireGuard, `warp_exit_create_masque()` = MASQUE.
 - `src/pool.c` — exit pool: synchronous first exit, background preload
   (half of size, jittered so parallel exits don't register simultaneously),
   round-robin leases, sticky leases (pinned key per exit; transparently rebinds
@@ -33,10 +48,58 @@ WireGuard over UDP plus a minimal outbound TCP/IP stack inside the tunnel.
 
 ## Build
 
+Requires `libnghttp2` (headers + shared library; `pkg install libnghttp2` on Termux).
+
 ```sh
 ./build.sh warp-c          # -> ./warp-c
 ./build.sh test_pool_rotate
+./build.sh test_masque     # offline varint/capsule/key/error tests
+./build.sh test_anthropic  # offline Anthropic Messages <-> OpenAI conversion tests
 ```
+
+## MASQUE quick test
+
+```sh
+./warp-c masque-trace ipv6   # register + enroll MASQUE key + HTTP/2 CONNECT-IP + /cdn-cgi/trace
+```
+
+`pool` and `socks` accept `--masque` to create every exit as a MASQUE CONNECT-IP
+HTTP/2 tunnel (each pool exit registers and enrolls its own ECDSA P-256 key):
+
+```sh
+./warp-c pool --size 2 --masque
+./warp-c socks --masque --port 1081 --size 4 --sticky-ports 1082-1085
+```
+
+`start.sh` defaults to `MASQUE=1`; set `MASQUE=0` to use WireGuard over UDP.
+
+## Local API (`--api-port`, default 8090 when passed by `start.sh`)
+
+- `GET /v1/models` — OpenAI-style model list.
+- `POST /v1/chat/completions` — OpenAI chat completions (SSE).
+- `POST /v1/messages` — **Anthropic Messages API compatible** (`src/anthropic.c`):
+  `system` string or block array, text / `tool_use` / `tool_result` content blocks,
+  Anthropic `tools` (`input_schema` -> OpenAI `parameters`), non-stream JSON
+  response and `stream: true` Anthropic SSE events (`message_start`,
+  `content_block_start/delta/stop`, `message_delta`, `message_stop`).
+  Errors use Anthropic's shape: `{"type":"error","error":{"type":...,"message":...}}`.
+- `GET /healthz` — `{"status":"ok"}`.
+
+### Model failover
+
+When the requested model is refused by the upstream (`429`, `403` or `5xx`, e.g.
+`429 FreeUsageLimitError`), `warp-c` tries the remaining models of
+`/v1/models` in order and returns the first `200`.
+Each attempt is logged to
+stderr (`model failover: ...`), and a successful fallback logs
+`model failover: requested=<model> used=<model>`.
+Send the header
+`X-Warp-No-Failover: 1` to disable failover for one request (used by
+`warp_model_latency.py` so each model is measured on its own).
+
+The Anthropic translation is based on the approach in
+`bigdata2211it-web/opencode-free-proxy` (`server.mjs`) and the stop-reason /
+error mapping in `jasonxu114514/opencode2api` (`internal/protocol/response.go`).
 
 ## Releases (CD)
 
@@ -166,10 +229,12 @@ resolve its own host (recursion).
 
 - `GET /healthz` — `{ok, active, preload, cooling, size, standby, inflight}`
 - `GET /stats` — uptime, pool counts, totals: requests, failed_requests,
-  bytes_up/down, retires, exits_created
+  bytes_up/down, retires, exits_created, proactive_rotations,
+  distinct_egress_64, rotate_after_ms, max_leases, cooldown_ms,
+  cooldown_max_ms
 - `GET /exits` — active and draining entries (index, id, egress, endpoint,
-  refs, sticky_keys, handshakes, handshake_ms, age_ms, retire metadata) plus
-  `recent_retires` ring (last 16)
+  refs, sticky_keys, leases, rotate_in_ms, handshakes, handshake_ms, age_ms,
+  retire metadata) plus `recent_retires` ring (last 16)
 - `GET /sticky` — sticky key → exit index, entry id, last_used_age_ms
 - `POST /rotate?key=<sticky>` — unpin a sticky key (next connection re-pins)
 - `POST /retire?exit=<index>` — force-retire an active exit (same cooldown +
@@ -177,6 +242,39 @@ resolve its own host (recursion).
 
 `POST`/`GET` on the wrong method returns 405 with `Allow`; bad key/exit returns
 400; unknown key/index 404; retiring an inactive exit 409 (not active).
+
+## Egress /64 rotation stability
+
+Rotation is no longer purely reactive. The pool proactively retires exits
+before they degrade, escalates cooldowns for repeat-offender /64s, and picks
+non-sticky exits by health-aware scoring instead of blind round-robin:
+
+- **Proactive age rotation** (`--rotate-after-sec`, default 1800s = 30min,
+  0 = off): each exit gets a rotate-after deadline (created + age + up to
+  10% deterministic jitter). When due — and only while more than one exit is
+  active, one exit per worker cycle — it retires with reason `max_age` and
+  the existing refill path replaces it. `--rotate-max-leases N` (default 0 =
+  off) additionally retires an exit after N acquired leases (reason
+  `max_leases`). Both count in `proactive_rotations` (/stats).
+- **Strike-escalated /64 cooldown** (`--egress-cooldown-sec`, default 120s;
+  `--egress-cooldown-max-sec`, default 1800s): every retire cools the egress
+  /64 (IPv6 masked to /64, IPv4 to /32). A repeat retire of the same /64
+  within 1h doubles the cooldown (120s → 240s → 480s … capped); a quiet
+  hour resets strikes. A `Retry-After` header above the computed cooldown
+  still wins as a floor.
+- **Health-aware acquire scoring** (non-sticky only; sticky pinning is
+  unchanged): candidates are scored by live refs, probe failures,
+  consecutive/windowed errors, unhealthy flag, and lease/age exhaustion;
+  the least-penalized exit wins (round-robin breaks ties).
+- **Health worker**: cond-wait until the next probe is due (no busy spin),
+  clears `healthy` on probe failure (3 failures → retire `health`), and
+  detects egress drift — a probed egress whose /64 changed into another
+  active/cooling /64 retires with reason `egress_drift`.
+
+Flags apply to both `pool` and `socks`. `distinct_egress_64` in /stats
+should equal the active count; /exits exposes per-exit `leases` and
+`rotate_in_ms` (-1 when age rotation is off). Offline unit coverage for the
+/64 key masking and cooldown escalation: `./build.sh test_rotation`.
 
 Each request against the SOCKS proxy emits one structured stdout line:
 
@@ -252,6 +350,26 @@ req ts_ms=<realtime_ms> listener=<port> sticky=<key or -> exit=<index> target=<h
 - Preload jitter: parallel exits now stagger registration with 0–500ms
   jitter per exit and 0–750ms on retry pauses; `--wait-preload-ms` /
   `--wait-full` control the pre-listen wait.
+- Egress /64 rotation stability: `test_rotation` offline checks pass
+  (/64 masking, strike cooldown doubling/cap/overflow); live smoke on alt
+  ports (`--port 1199 --size 2 --rotate-after-sec 5 --admin-port 1190`):
+  distinct_egress_64 == active, leases tracked per exit, admin retire
+  replaced the /64, and proactive `max_age` rotation fired
+  (proactive_rotations ≥ 1).
+
+- Post-Phase-3 hardening (Dec 29): endpoint prioritization — Cloudflare
+  randomizes the order of the 15 registered endpoints (3 hosts × ports
+  {2408, 500, 1701, 4500} + fallbacks) and the non-2408 ports were observed
+  dead, burning the ~6s-per-endpoint handshake window before a working
+  `:2408` was reached; `warp_exit_create` now stable-sorts literal `:2408`
+  first, other literal ports second, hostnames last. Trace/pool failures now
+  surface the real reason via `warp_exit_error()` instead of an empty
+  message, and the TLS error path no longer misreports BoringSSL's
+  `X509_V_ERR_INVALID_CALL` ("verification never completed" sentinel) as a
+  certificate failure. Verified: `trace ipv6` 3/3 PASS (handshake 0.9s
+  direct / ~13s with hostname failover, probe ~0.2s, `warp=on`); production
+  restarted on the new binary: `/healthz` ok, curl via 1081 and sticky 1082
+  both `warp=on` on distinct egresses, API `/v1/models` OK.
 
 ## Roadmap
 

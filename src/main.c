@@ -7,6 +7,7 @@
 
 #include "admin.h"
 #include "api.h"
+#include "masque.h"
 #include "pool.h"
 #include "reg.h"
 #include "resolve.h"
@@ -67,7 +68,10 @@ static int cmd_trace(const char *stack) {
         return 1;
     }
     if (warp_exit_wait_ready(e, 20000) < 0) {
-        printf("handshake failed: %s (endpoint=%s)\n", err, warp_exit_endpoint(e));
+        const char *why = warp_exit_error(e);
+        printf("handshake failed: %s (endpoint=%s)\n",
+               why && *why ? why : "timeout waiting for handshake (20s)",
+               warp_exit_endpoint(e));
         warp_exit_destroy(e);
         return 1;
     }
@@ -82,6 +86,51 @@ static int cmd_trace(const char *stack) {
         return 1;
     }
     printf("PROBE OK in %llums: egress=%s (local v6=%s)\n",
+           (unsigned long long)(now_ms() - t0), egress, reg.address_v6);
+    warp_exit_destroy(e);
+    return 0;
+}
+
+static int cmd_masque_trace(const char *stack) {
+    warp_registration reg;
+    warp_masque_identity mid;
+    char err[256] = {0};
+    int retry = 0;
+    uint64_t t0 = now_ms();
+    printf("registering WARP device + enrolling MASQUE key...\n");
+    fflush(stdout);
+    if (warp_masque_register(&reg, &mid, &retry, err, sizeof(err)) < 0) {
+        printf("masque register failed: %s (retry_after=%d)\n", err, retry);
+        return 1;
+    }
+    printf("registered in %llums: v6=%s v4=%s endpoint_v4=%s endpoint_v6=%s\n",
+           (unsigned long long)(now_ms() - t0), reg.address_v6, reg.address_v4,
+           mid.endpoint_v4, mid.endpoint_v6);
+    fflush(stdout);
+    t0 = now_ms();
+    warp_exit *e = warp_exit_create_masque(&reg, &mid, stack, err, sizeof(err));
+    if (!e) {
+        printf("masque exit create failed: %s\n", err);
+        return 1;
+    }
+    if (warp_exit_wait_ready(e, 20000) < 0) {
+        const char *why = warp_exit_error(e);
+        printf("masque connect failed: %s\n",
+               why && *why ? why : "timeout waiting for MASQUE tunnel");
+        warp_exit_destroy(e);
+        return 1;
+    }
+    printf("MASQUE tunnel OK in %llums via %s\n", (unsigned long long)(now_ms() - t0),
+           warp_exit_endpoint(e));
+    fflush(stdout);
+    t0 = now_ms();
+    char egress[128] = {0};
+    if (warp_exit_probe(e, egress, sizeof(egress), 15000, err, sizeof(err)) < 0) {
+        printf("probe failed: %s\n", err);
+        warp_exit_destroy(e);
+        return 1;
+    }
+    printf("PROBE OK in %llums: egress=%s (masque local v6=%s)\n",
            (unsigned long long)(now_ms() - t0), egress, reg.address_v6);
     warp_exit_destroy(e);
     return 0;
@@ -125,12 +174,12 @@ static int parse_port_list(const char *spec, int *out, int cap) {
     return count;
 }
 
-static int cmd_pool(int size, const char *stack) {
+static int cmd_pool(int size, const char *stack, const warp_pool_config *pool_cfg) {
     char err[256] = {0};
     uint64_t t0 = now_ms();
     printf("creating WARP pool (size=%d stack=%s)...\n", size, stack);
     fflush(stdout);
-    warp_pool *p = warp_pool_create(size, stack, err, sizeof(err));
+    warp_pool *p = warp_pool_create_ex(size, stack, pool_cfg, err, sizeof(err));
     if (!p) {
         printf("pool create failed: %s\n", err);
         return 1;
@@ -151,7 +200,8 @@ static int cmd_pool(int size, const char *stack) {
 
 static int cmd_socks(int port, int size, const char *stack, const char *sticky_spec,
                      int admin_port, const socks5_options *opts, int http_port,
-                     int api_port, int wait_preload_ms, int wait_full) {
+                     int api_port, int wait_preload_ms, int wait_full,
+                     const warp_pool_config *pool_cfg) {
     char err[256] = {0};
     socks5_listener listeners[65];
     memset(listeners, 0, sizeof(listeners));
@@ -193,7 +243,7 @@ static int cmd_socks(int port, int size, const char *stack, const char *sticky_s
 
     printf("creating WARP pool (size=%d stack=%s)...\n", size, stack);
     fflush(stdout);
-    warp_pool *p = warp_pool_create(size, stack, err, sizeof(err));
+    warp_pool *p = warp_pool_create_ex(size, stack, pool_cfg, err, sizeof(err));
     if (!p) {
         printf("pool create failed: %s\n", err);
         return 1;
@@ -252,14 +302,18 @@ static void usage(const char *prog) {
     printf("usage: %s <command> [options]\n"
            "  regtest                               register one WARP device\n"
            "  trace [ipv6|ipv4|dual]                register + tunnel + probe trace\n"
-           "  pool [--size N] [--stack S]           create pool, preload, print snapshot\n"
+           "  masque-trace [ipv6|ipv4|dual]         register + MASQUE (HTTP/2) tunnel + probe trace\n"
+           "  pool [--size N] [--stack S] [--masque] create pool, preload, print snapshot\n"
            "  socks [--port P] [--size N] [--stack S] [--sticky-ports A-B,C]\n"
            "        [--max-clients N] [--admin-port P] [--http-port P] [--api-port P]\n"
            "        [--require-auth] [--allow-users LIST] [--idle-timeout SEC]\n"
-           "        [--wait-preload-ms N] [--wait-full]\n"
+           "        [--wait-preload-ms N] [--wait-full] [--masque]\n"
+           "        --masque uses MASQUE CONNECT-IP over HTTP/2 (TLS 443) exits\n"
+           "        instead of WireGuard over UDP.\n"
            "        [--dns-mode system|doh|server|auto] [--dns-server HOST[:PORT]]\n"
            "        [--doh-host HOST] [--doh-path PATH] [--dns-cache-sec N]\n"
-           "        [--dns-tunnel]\n"
+           "        [--dns-tunnel] [--rotate-after-sec N] [--rotate-max-leases N]\n"
+           "        [--egress-cooldown-sec N] [--egress-cooldown-max-sec N]\n"
            "        SOCKS5 proxy via WARP exits; ports auto-detect SOCKS5 vs HTTP\n"
            "        (CONNECT / absolute-URI). Sticky ports pin each listener to one\n"
            "        WARP exit; SOCKS5 username (RFC 1929) or HTTP Basic\n"
@@ -278,6 +332,12 @@ static void usage(const char *prog) {
            "        cached --dns-cache-sec seconds (default 60, 0 disables).\n"
            "        --dns-tunnel resolves proxy target hostnames through the WARP\n"
            "        tunnel itself (egress-consistent, bypasses local DNS).\n"
+           "        Egress rotation: exits are proactively retired after\n"
+           "        --rotate-after-sec seconds of age (default 1800, 0=off,\n"
+           "        +0-10%% jitter) or --rotate-max-leases leases (default 0=off);\n"
+           "        retired /64 blocks cool down --egress-cooldown-sec seconds\n"
+           "        (default 120, doubling per repeat strike within 1h) up to\n"
+           "        --egress-cooldown-max-sec (default 1800). See /stats.\n"
            "        Note: the tunnel carries TCP only; QUIC/UDP is not tunneled and\n"
            "        browsers fall back to TCP automatically.\n",
            prog);
@@ -292,6 +352,8 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (!strcmp(cmd, "regtest")) return cmd_regtest();
     if (!strcmp(cmd, "trace")) return cmd_trace(argc > 2 ? argv[2] : "ipv6");
+    if (!strcmp(cmd, "masque-trace"))
+        return cmd_masque_trace(argc > 2 ? argv[2] : "ipv6");
 
     int size = 2;
     int port = 1081;
@@ -303,6 +365,7 @@ int main(int argc, char **argv) {
     int idle_timeout_sec = 0;
     int wait_preload_ms = 30000;
     int wait_full = 0;
+    int masque = 0;
     const char *dns_mode_str = NULL;
     const char *dns_server = NULL;
     const char *doh_host = NULL;
@@ -310,6 +373,14 @@ int main(int argc, char **argv) {
     int dns_cache_sec = -1;
     int dns_cache_sec_provided = 0;
     int dns_tunnel = 0;
+    int rotate_after_sec = 1800;
+    int rotate_after_provided = 0;
+    int rotate_max_leases = 0;
+    int rotate_max_leases_provided = 0;
+    int egress_cooldown_sec = 120;
+    int egress_cooldown_provided = 0;
+    int egress_cooldown_max_sec = 1800;
+    int egress_cooldown_max_provided = 0;
     const char *stack = "ipv6";
     const char *sticky_spec = NULL;
     const char *allow_users = NULL;
@@ -340,6 +411,8 @@ int main(int argc, char **argv) {
             wait_preload_ms = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--wait-full")) {
             wait_full = 1;
+        } else if (!strcmp(argv[i], "--masque")) {
+            masque = 1;
         } else if (!strcmp(argv[i], "--dns-mode") && i + 1 < argc) {
             dns_mode_str = argv[++i];
         } else if (!strcmp(argv[i], "--dns-server") && i + 1 < argc) {
@@ -353,6 +426,18 @@ int main(int argc, char **argv) {
             dns_cache_sec_provided = 1;
         } else if (!strcmp(argv[i], "--dns-tunnel")) {
             dns_tunnel = 1;
+        } else if (!strcmp(argv[i], "--rotate-after-sec") && i + 1 < argc) {
+            rotate_after_sec = atoi(argv[++i]);
+            rotate_after_provided = 1;
+        } else if (!strcmp(argv[i], "--rotate-max-leases") && i + 1 < argc) {
+            rotate_max_leases = atoi(argv[++i]);
+            rotate_max_leases_provided = 1;
+        } else if (!strcmp(argv[i], "--egress-cooldown-sec") && i + 1 < argc) {
+            egress_cooldown_sec = atoi(argv[++i]);
+            egress_cooldown_provided = 1;
+        } else if (!strcmp(argv[i], "--egress-cooldown-max-sec") && i + 1 < argc) {
+            egress_cooldown_max_sec = atoi(argv[++i]);
+            egress_cooldown_max_provided = 1;
         } else {
             printf("unknown argument: %s\n", argv[i]);
             usage(argv[0]);
@@ -367,6 +452,22 @@ int main(int argc, char **argv) {
         printf("invalid --dns-cache-sec %d\n", dns_cache_sec);
         return 1;
     }
+    if ((rotate_after_provided && rotate_after_sec < 0) ||
+        (rotate_max_leases_provided && rotate_max_leases < 0) ||
+        (egress_cooldown_provided && egress_cooldown_sec < 0) ||
+        (egress_cooldown_max_provided && egress_cooldown_max_sec < 0)) {
+        printf("invalid rotation option (values must be >= 0)\n");
+        return 1;
+    }
+    warp_pool_config pool_cfg = warp_pool_default_config();
+    if (rotate_after_provided)
+        pool_cfg.max_exit_age_ms = (uint64_t)rotate_after_sec * 1000ULL;
+    if (rotate_max_leases_provided) pool_cfg.max_leases = rotate_max_leases;
+    if (egress_cooldown_provided)
+        pool_cfg.cooldown_ms = (uint64_t)egress_cooldown_sec * 1000ULL;
+    if (egress_cooldown_max_provided)
+        pool_cfg.cooldown_max_ms = (uint64_t)egress_cooldown_max_sec * 1000ULL;
+    pool_cfg.masque = masque;
     /* Configure the DNS resolution layer before any pool/registration work. */
     {
         warp_dns_config dc;
@@ -392,7 +493,7 @@ int main(int argc, char **argv) {
         dc.tunnel = dns_tunnel;
         warp_dns_configure(&dc);
     }
-    if (!strcmp(cmd, "pool")) return cmd_pool(size, stack);
+    if (!strcmp(cmd, "pool")) return cmd_pool(size, stack, &pool_cfg);
     if (http_port < 0 || http_port > 65535) {
         printf("invalid --http-port %d\n", http_port);
         return 1;
@@ -414,7 +515,7 @@ int main(int argc, char **argv) {
         opts.allow_users = allow_users;
         if (idle_timeout_sec > 0) opts.idle_timeout_sec = idle_timeout_sec;
         return cmd_socks(port, size, stack, sticky_spec, admin_port, &opts, http_port,
-                         api_port, wait_preload_ms, wait_full);
+                         api_port, wait_preload_ms, wait_full, &pool_cfg);
     }
     usage(argv[0]);
     return 1;

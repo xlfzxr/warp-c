@@ -1,6 +1,7 @@
 #include "api.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -17,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "anthropic.h"
 #include "json.h"
 #include "shape.h"
 #include "tls_http.h"
@@ -187,6 +189,7 @@ typedef struct {
     char path[512];
     size_t content_length;
     int chunked;
+    int no_failover;
 } req_head;
 
 static const char *find_header_end(const char *buf, size_t len) {
@@ -232,6 +235,8 @@ static int parse_req_head(const char *buf, size_t len, size_t *header_len, req_h
                 out->content_length = (size_t)strtoull(tmp, NULL, 10);
             } else if (strcmp(key, "transfer-encoding") == 0) {
                 if (vlen >= 7 && strncasecmp(v, "chunked", 7) == 0) out->chunked = 1;
+            } else if (strcmp(key, "x-warp-no-failover") == 0) {
+                out->no_failover = 1;
             }
         }
         p = e + 2;
@@ -397,30 +402,90 @@ static int read_request(int fd, req_head *head, char **body, size_t *body_len) {
 
 static const char B62[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+/* OpenCode Identifier algorithm (cli/idgen.mjs, 9router
+ * executors/opencode.js): session IDs are descending —
+ * ~((now_ms << 12) | counter) as 48-bit, rendered as prefix_ + 12 lowercase
+ * hex + 14 base62 chars. The counter resets every millisecond and must stay
+ * small: upstream decodes it and rejects >= ~100 with 403 FreeTierError. */
+static uint64_t ses_last_ms = 0;
+static uint64_t ses_counter = 0;
 static void make_session(char out[32]) {
-    uint8_t rb[32];
+    uint8_t rb[14];
     random_bytes(rb, sizeof(rb));
-    uint64_t ms = now_realtime_ms();
-    uint64_t day = 86400000ULL;
-    uint64_t today = (ms / day) * day;
-    uint64_t days = ((uint64_t)rb[0] << 8 | rb[1]) % 30;
-    uint64_t base = today - days * day;
-    uint64_t current = (base << 12) | 1ULL;
-    uint64_t inv = (~current) & 0xFFFFFFFFFFFFULL;
-    char timehex[13];
-    for (int i = 0; i < 6; i++)
-        snprintf(timehex + i * 2, 3, "%02x",
-                 (unsigned)((inv >> (40 - 8 * i)) & 0xff));
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    uint64_t now = now_realtime_ms();
+    if (now != ses_last_ms) {
+        ses_last_ms = now;
+        ses_counter = 0;
+    }
+    ses_counter++;
+    uint64_t v = (now << 12) | (ses_counter & 0xFFFULL);
+    pthread_mutex_unlock(&mu);
+    v = (~v) & 0xFFFFFFFFFFFFULL;
+    char timehex[16];
+    snprintf(timehex, sizeof(timehex), "%012llx", (unsigned long long)v);
     char suffix[15];
-    for (int i = 0; i < 14; i++) suffix[i] = B62[rb[2 + i] % 62];
+    for (int i = 0; i < 14; i++) suffix[i] = B62[rb[i] % 62];
     suffix[14] = 0;
     snprintf(out, 32, "ses_%s%s", timehex, suffix);
 }
 
-static void make_project(char out[41]) {
-    uint8_t rb[20];
-    random_bytes(rb, sizeof(rb));
-    hex_encode(rb, sizeof(rb), out);
+/* Stable session identity (9router): the real CLI reuses one long-lived
+ * session per conversation, and free-tier quota is accounted per session —
+ * minting a fresh id per request burns through it (429 with growing
+ * reset delays). Keep one stable session for this process; forget it when
+ * upstream session-class rejects it so the next request re-mints. */
+static char stable_ses[32];
+static pthread_mutex_t stable_mu = PTHREAD_MUTEX_INITIALIZER;
+static void get_stable_session(char out[32]) {
+    pthread_mutex_lock(&stable_mu);
+    if (!stable_ses[0]) make_session(stable_ses);
+    memcpy(out, stable_ses, 32);
+    pthread_mutex_unlock(&stable_mu);
+}
+static void forget_stable_session(const char *ses) {
+    pthread_mutex_lock(&stable_mu);
+    if (ses && strcmp(stable_ses, ses) == 0) stable_ses[0] = 0;
+    pthread_mutex_unlock(&stable_mu);
+}
+
+static int body_is_overloaded(const char *body, size_t len) {
+    if (!body || len < 10) return 0;
+    for (size_t i = 0; i + 10 <= len; i++) {
+        const char *needle = "overloaded";
+        size_t j = 0;
+        while (j < 10 && tolower((unsigned char)body[i + j]) == needle[j]) j++;
+        if (j == 10) return 1;
+    }
+    return 0;
+}
+
+/* 403 (any) or 429 that is not transient overload = the session id itself
+ * is spent/flagged (9router classifyRejection). */
+static int session_class_rejection(int status, const char *body, size_t len) {
+    if (status == 403) return 1;
+    if (status == 429) return !body_is_overloaded(body, len);
+    return 0;
+}
+
+/* x-opencode-project in v2 is a stable 32-hex id per client instance. */
+static void make_project(char out[33]) {
+    static char cached[33];
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!cached[0]) {
+        uint8_t rb[16];
+        random_bytes(rb, sizeof(rb));
+        hex_encode(rb, sizeof(rb), cached);
+    }
+    memcpy(out, cached, 33);
+    pthread_mutex_unlock(&mu);
+}
+
+static int body_is_free_usage_limit(const char *body, size_t len) {
+    return body && len >= sizeof("FreeUsageLimitError") - 1 &&
+           memmem(body, len, "FreeUsageLimitError", sizeof("FreeUsageLimitError") - 1) != NULL;
 }
 
 static int try_once(warp_pool *pool, const char *body, size_t body_len, const char *headers,
@@ -454,7 +519,12 @@ static int try_once(warp_pool *pool, const char *body, size_t body_len, const ch
     }
     *got_status = resp->status;
     warp_pool_record_request(pool, resp->status >= 400, body_len, resp->body_len);
-    if (resp->status == 429 || resp->status == 403) {
+    if (resp->status == 429 && body_is_free_usage_limit(resp->body, resp->body_len)) {
+        /* Anonymous free-tier quota is global, not per WARP exit: retiring the
+         * exit (and cooling its /64) cannot help and would churn the pool.
+         * call_upstream fails fast / tries direct egress instead. */
+        warp_pool_note_status(pool, e, 0, 0);
+    } else if (resp->status == 429 || resp->status == 403) {
         int attention = resp->status == 403 && resp->body && resp->body_len &&
                         memmem(resp->body, resp->body_len, "Attention Required", 18);
         if (attention) warp_pool_retire(pool, e, 403, "http_403_challenge");
@@ -468,24 +538,54 @@ static int try_once(warp_pool *pool, const char *body, size_t body_len, const ch
     return 0;
 }
 
+/* One attempt over direct egress (no WARP tunnel), golden TLS profile.
+ * Used as fallback when the WARP egress range is quota-burned for this
+ * anonymous tier (verified live: same request 200 direct, 429 via every
+ * WARP exit). */
+static int try_once_direct(const char *body, size_t body_len, const char *headers,
+                           http_response *resp, int *got_status, char *err, size_t errlen) {
+    *got_status = 0;
+    memset(resp, 0, sizeof(*resp));
+    http_transport tr;
+    if (http_transport_direct("opencode.ai", 443, 10000, &tr, err, errlen) < 0) return -1;
+    int rc = https_request_ex(&tr, "opencode.ai", 443, "POST",
+                              "/inference/openai/v1/chat/completions", headers, body, body_len,
+                              60000, 1, resp, err, errlen);
+    if (tr.close) tr.close(tr.ctx);
+    if (rc < 0) return -1;
+    *got_status = resp->status;
+    return 0;
+}
+
 static int call_upstream(warp_pool *pool, const char *body, size_t body_len,
                          int *out_status, char **out_body, size_t *out_len, char *err,
                          size_t errlen) {
     char session[32];
-    make_session(session);
-    char project[41];
+    get_stable_session(session);
+    char project[33];
     make_project(project);
+    /* Per-call tracing ids, same shape as the real v2 client (b3 + W3C). */
+    uint8_t trb[32];
+    random_bytes(trb, sizeof(trb));
+    char traceid[33], spanid[17], parentspan[17];
+    hex_encode(trb, 16, traceid);
+    hex_encode(trb + 16, 8, spanid);
+    hex_encode(trb + 24, 8, parentspan);
+    /* Header set/order mirrors the captured v2 client (golden-v2):
+     * no x-opencode-request in v2, UA is opencode/latest/2.6.7/cli. */
     sb hdr = {0};
     sb_str(&hdr,
-           "Content-Type: application/json\r\n"
            "Authorization: Bearer public\r\n"
-           "x-opencode-client: cli\r\n");
-    sb_fmt(&hdr, "x-session-affinity: %s\r\n", session);
-    sb_fmt(&hdr, "X-Session-Id: %s\r\n", session);
+           "Content-Type: application/json\r\n"
+           "User-Agent: opencode/latest/2.6.7/cli\r\n");
+    sb_fmt(&hdr, "b3: %s-%s-1-%s\r\n", traceid, spanid, parentspan);
+    sb_fmt(&hdr, "traceparent: 00-%s-%s-01\r\n", traceid, spanid);
+    sb_str(&hdr, "x-opencode-client: cli\r\n");
+    sb_fmt(&hdr, "x-opencode-project: %s\r\n", project);
     sb_fmt(&hdr, "x-opencode-session: %s\r\n", session);
     sb_fmt(&hdr, "x-opencode-session-id: %s\r\n", session);
-    sb_str(&hdr, "User-Agent: opencode/latest/2.1.1/cli\r\n");
-    sb_fmt(&hdr, "x-opencode-project: %s\r\n", project);
+    sb_fmt(&hdr, "x-session-affinity: %s\r\n", session);
+    sb_fmt(&hdr, "x-session-id: %s\r\n", session);
     sb_str(&hdr, "Accept: */*\r\n");
     if (hdr.oom) {
         free(hdr.data);
@@ -493,6 +593,7 @@ static int call_upstream(warp_pool *pool, const char *body, size_t body_len,
         return -1;
     }
     uint64_t deadline = now_ms() + API_TOTAL_TIMEOUT_MS;
+    int last_sess_reject = 0;
     for (int attempt = 0; attempt < API_MAX_ATTEMPTS && now_ms() < deadline; attempt++) {
         http_response resp;
         int status = 0;
@@ -524,6 +625,8 @@ static int call_upstream(warp_pool *pool, const char *body, size_t body_len,
             free(hdr.data);
             return 0;
         }
+        last_sess_reject =
+            session_class_rejection(status, resp.body, resp.body_len);
         /* Retire/rotate the exit that hit a quota or WAF block. */
         if (status == 429 || status == 403) {
             int attention = resp.body && resp.body_len &&
@@ -533,21 +636,65 @@ static int call_upstream(warp_pool *pool, const char *body, size_t body_len,
                    directly; warp_pool_report handles 403 status retirement. */
             }
         }
+        int64_t ra_secs = (status == 429 || status == 403) && resp.retry_after[0]
+                              ? warp_parse_retry_after(resp.retry_after)
+                              : 0;
+        int free_limit = body_is_free_usage_limit(resp.body, resp.body_len);
+        /* A free-tier quota refusal (or any Retry-After over a minute) will
+         * not clear by rotating exits within a client-tolerable window:
+         * fail fast with the upstream 429 instead of sleeping up to the
+         * 10-minute deadline and looking dead to the client. Rotating
+         * egresses cannot help when the quota is not per-egress (verified
+         * live: direct non-WARP egress gets the same FreeUsageLimitError).
+         * The exit that hit the 429 was already retired in try_once. */
+        if ((status == 429 && free_limit) || ra_secs > 60) {
+            /* The WARP egress range is quota-burned for this anonymous tier
+             * (verified live: identical request is 200 direct, 429 via every
+             * WARP exit). One direct-egress attempt before giving up. */
+            http_response dresp;
+            int dstatus = 0;
+            char derr[256] = {0};
+            int drc = try_once_direct(body, body_len, hdr.data, &dresp, &dstatus, derr,
+                                      sizeof(derr));
+            free(hdr.data);
+            if (drc == 0 && dstatus != 0) {
+                if (session_class_rejection(dstatus, dresp.body, dresp.body_len))
+                    forget_stable_session(session);
+                *out_status = dstatus;
+                *out_body = dresp.body ? dresp.body : calloc(1, 1);
+                *out_len = dresp.body_len;
+                free(resp.body);
+                return 0;
+            }
+            if (last_sess_reject) forget_stable_session(session);
+            *out_status = status;
+            *out_body = resp.body ? resp.body : calloc(1, 1);
+            *out_len = resp.body_len;
+            return 0;
+        }
         if (attempt + 1 < API_MAX_ATTEMPTS && now_ms() < deadline) {
             uint64_t sleep_ms = 100;
-            if ((status == 429 || status == 403) && resp.retry_after[0]) {
-                int64_t ra = warp_parse_retry_after(resp.retry_after);
-                if (ra > 0) {
-                    uint64_t remaining = (uint64_t)(deadline - now_ms());
-                    uint64_t want = (uint64_t)ra * 1000;
-                    sleep_ms = want < remaining ? want : remaining;
-                }
+            uint64_t remaining = (uint64_t)(deadline - now_ms());
+            if (status == 429 && body_is_overloaded(resp.body, resp.body_len)) {
+                /* Transient load shedding (9router): retry the same session
+                 * with 800/1600/2400/3200/4000ms backoff + jitter (~20s). */
+                uint8_t jb = 0;
+                random_bytes(&jb, 1);
+                uint64_t want = 800ULL * (uint64_t)(attempt + 1);
+                if (want > 4000) want = 4000;
+                want += jb % 250;
+                sleep_ms = want < remaining ? want : remaining;
+            } else if (ra_secs > 0) {
+                uint64_t want = (uint64_t)ra_secs * 1000;
+                if (want > 15000) want = 15000;
+                sleep_ms = want < remaining ? want : remaining;
             }
             struct timespec ts = {.tv_sec = (time_t)(sleep_ms / 1000),
                                   .tv_nsec = (long)((sleep_ms % 1000) * 1000000L)};
             nanosleep(&ts, NULL);
         }
     }
+    if (last_sess_reject) forget_stable_session(session);
     free(hdr.data);
     set_err(err, errlen, "upstream retries exhausted");
     return -1;
@@ -567,35 +714,167 @@ static const char *MODELS_JSON =
     "{\"id\":\"hy4-flash-free\",\"object\":\"model\",\"owned_by\":\"opencode\"}"
     "]}";
 
-static void handle_chat(api_server *s, int fd, const char *body, size_t body_len) {
-    json_value *payload = json_parse(body, body_len);
-    if (!payload || payload->type != JSON_OBJ) {
-        if (payload) json_free(payload);
+static int should_failover_status(int status) {
+    return status == 429 || status == 403 || status >= 500;
+}
+
+/* Candidate models: the requested model first, then the /v1/models list
+ * (deduplicated). */
+static int model_candidates(const char *requested, char out[][64], int max) {
+    int n = 0;
+    if (!requested || !*requested) {
+        /* Preserve the old behaviour when the request names no model: one
+         * attempt with an empty model, no failover. */
+        if (max > 0) out[0][0] = 0;
+        return max > 0 ? 1 : 0;
+    }
+    snprintf(out[n], 64, "%s", requested);
+    n++;
+    json_value *root = json_parse(MODELS_JSON, strlen(MODELS_JSON));
+    if (root) {
+        const json_value *data = json_obj_get(root, "data");
+        for (size_t i = 0; data && data->type == JSON_ARR && i < data->count && n < max; i++) {
+            const json_value *item = json_arr_get(data, i);
+            const char *id = item ? json_obj_str(item, "id") : NULL;
+            if (!id || !*id) continue;
+            int dup = 0;
+            for (int k = 0; k < n; k++)
+                if (!strcmp(out[k], id)) dup = 1;
+            if (dup) continue;
+            snprintf(out[n], 64, "%s", id);
+            n++;
+        }
+        json_free(root);
+    }
+    return n;
+}
+
+/* Shape + call upstream for the requested model, then fail over to the other
+ * models from /v1/models when the upstream refuses (429/403/5xx).
+ * Returns 0 when an upstream response was obtained (status in *out_status;
+ * *out_result is only set when status == 200), -1 when the request could not
+ * be shaped (client error), -2 on upstream/transport failure. */
+int warp_api_call_with_failover(warp_pool *pool, api_upstream_fn upstream,
+                                 const char *req_body, size_t req_len,
+                                 const char *requested_model, int allow_failover,
+                                 int *out_status, char **out_body, size_t *out_len,
+                                 shape_result **out_result, char *err, size_t errlen) {
+    char models[16][64];
+    int nmodels = model_candidates(requested_model, models, 16);
+    if (nmodels == 0) {
+        set_err(err, errlen, "model is required");
+        return -1;
+    }
+    int tries = allow_failover ? nmodels : 1;
+    int final_status = 0;
+    char final_err[256] = {0};
+    for (int i = 0; i < tries; i++) {
+        json_value *payload = json_parse(req_body, req_len);
+        if (!payload || payload->type != JSON_OBJ) {
+            if (payload) json_free(payload);
+            set_err(err, errlen, "request body must be a JSON object");
+            return -1;
+        }
+        if (json_obj_set_str(payload, "model", models[i]) < 0) {
+            json_free(payload);
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        char *shaped = NULL;
+        size_t shaped_len = 0;
+        shape_result *result = NULL;
+        char serr[256] = {0};
+        if (shape_chat_request(payload, models[i], &shaped, &shaped_len, &result, serr,
+                                sizeof(serr)) < 0) {
+            json_free(payload);
+            set_err(err, errlen, "%s", serr[0] ? serr : "failed to shape request");
+            return -1;
+        }
+        json_free(payload);
+
+        /* Debug aid: WARP_DUMP_SHAPED=/path writes the exact upstream body. */
+        const char *dump = getenv("WARP_DUMP_SHAPED");
+        if (dump && *dump) {
+            FILE *df = fopen(dump, "wb");
+            if (df) {
+                fwrite(shaped, 1, shaped_len, df);
+                fclose(df);
+            }
+        }
+
+        int status = 0;
+        char *up_body = NULL;
+        size_t up_len = 0;
+        char uerr[256] = {0};
+        int rc = upstream(pool, shaped, shaped_len, &status, &up_body, &up_len, uerr,
+                           sizeof(uerr));
+        free(shaped);
+        if (rc < 0) {
+            if (getenv("WARP_DEBUG"))
+                fprintf(stderr, "[api] model=%s transport failed: %s\n", models[i], uerr);
+            shape_result_free(result);
+            set_err(err, errlen, "%s", uerr[0] ? uerr : "upstream failed");
+            return -2;
+        }
+        if (status == 200) {
+            if (i > 0)
+                fprintf(stderr, "[api] model failover: requested=%s used=%s\n",
+                        requested_model ? requested_model : "", models[i]);
+            else if (getenv("WARP_DEBUG"))
+                fprintf(stderr, "[api] model=%s status=200 body_len=%zu\n", models[i],
+                        up_len);
+            *out_status = status;
+            *out_body = up_body;
+            *out_len = up_len;
+            *out_result = result;
+            return 0;
+        }
+        final_status = status;
+        snprintf(final_err, sizeof(final_err), "upstream status %d", status);
+        if (getenv("WARP_DEBUG"))
+            fprintf(stderr, "[api] model=%s upstream_status=%d body=%.300s\n", models[i],
+                    status, up_body ? up_body : "");
+        if (i + 1 < tries && should_failover_status(status))
+            fprintf(stderr, "[api] model failover: %s -> %s (status %d)\n", models[i],
+                    models[i + 1], status);
+        free(up_body);
+        shape_result_free(result);
+        if (!should_failover_status(status)) break;
+    }
+    *out_status = final_status;
+    *out_body = NULL;
+    *out_len = 0;
+    *out_result = NULL;
+    set_err(err, errlen, "%s", final_err[0] ? final_err : "upstream failed");
+    return 0;
+}
+
+static void handle_chat(api_server *s, int fd, const char *body, size_t body_len,
+                         int allow_failover) {
+    json_value *check = json_parse(body, body_len);
+    if (!check || check->type != JSON_OBJ) {
+        if (check) json_free(check);
         send_error_json(fd, 400, "Bad Request", "request body must be a JSON object");
         return;
     }
-    const char *model = json_obj_str(payload, "model");
-    char *shaped = NULL;
-    size_t shaped_len = 0;
-    shape_result *result = NULL;
-    char serr[256] = {0};
-    if (shape_chat_request(payload, model ? model : "", &shaped, &shaped_len, &result,
-                           serr, sizeof(serr)) < 0) {
-        json_free(payload);
-        send_error_json(fd, 400, "Bad Request", serr[0] ? serr : "failed to shape request");
-        return;
-    }
-    json_free(payload);
+    char requested_model[64] = {0};
+    const char *m = json_obj_str(check, "model");
+    if (m) snprintf(requested_model, sizeof(requested_model), "%s", m);
+    json_free(check);
 
     int status = 0;
     char *up_body = NULL;
     size_t up_len = 0;
+    shape_result *result = NULL;
     char uerr[256] = {0};
-    int rc = call_upstream(s->pool, shaped, shaped_len, &status, &up_body, &up_len, uerr,
-                           sizeof(uerr));
-    free(shaped);
-    if (rc < 0) {
-        shape_result_free(result);
+    int rc = warp_api_call_with_failover(s->pool, call_upstream, body, body_len,
+                                         requested_model, allow_failover, &status,
+                                         &up_body, &up_len, &result, uerr, sizeof(uerr));
+    if (rc == -1) {
+        send_error_json(fd, 400, "Bad Request", uerr[0] ? uerr : "failed to shape request");
+        return;
+    }
+    if (rc == -2) {
         send_error_json(fd, 502, "Bad Gateway", uerr[0] ? uerr : "upstream failed");
         return;
     }
@@ -606,35 +885,150 @@ static void handle_chat(api_server *s, int fd, const char *body, size_t body_len
         send_json(fd, status, "Upstream Error", b.data ? b.data : "{}");
         free(b.data);
         free(up_body);
-        shape_result_free(result);
+        if (result) shape_result_free(result);
         return;
     }
     char *out = NULL;
     size_t out_len = 0;
-    char *rewrite_err = NULL;
-    size_t rewrite_err_len = 0;
     char rerr[256] = {0};
     int looks_sse = 0;
     if (up_body && up_len) {
         const char *p = memmem(up_body, up_len, "data:", 5);
         if (p) looks_sse = 1;
     }
-    unsigned char *flags = malloc(sizeof(unsigned char) * (up_len ? up_len : 1));
-    (void)flags;
+    int rrc;
     if (looks_sse) {
-        rc = shape_rewrite_sse(result, up_body, up_len, &out, &out_len, rerr, sizeof(rerr));
+        rrc = shape_rewrite_sse(result, up_body, up_len, &out, &out_len, rerr, sizeof(rerr));
     } else {
-        rc = shape_rewrite_json(result, up_body, up_len, &out, &out_len, rerr, sizeof(rerr));
+        rrc = shape_rewrite_json(result, up_body, up_len, &out, &out_len, rerr, sizeof(rerr));
     }
     shape_result_free(result);
     free(up_body);
-    free(rewrite_err);
-    (void)rewrite_err_len;
-    if (rc < 0) {
+    if (rrc < 0) {
         send_error_json(fd, 502, "Bad Gateway", rerr[0] ? rerr : "failed to rewrite response");
         return;
     }
     send_http(fd, 200, "OK", looks_sse ? "text/event-stream" : "application/json", out,
+              out_len);
+    free(out);
+}
+
+static const char *http_reason(int status) {
+    switch (status) {
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 413: return "Payload Too Large";
+        case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 529: return "Overloaded";
+        default: return "Error";
+    }
+}
+
+static void send_anthropic_error(int fd, int status, const char *message) {
+    sb b = {0};
+    sb_str(&b, "{\"type\":\"error\",\"error\":{\"type\":");
+    sb_json_string(&b, anthropic_error_type(status));
+    sb_str(&b, ",\"message\":");
+    sb_json_string(&b, message ? message : "error");
+    sb_str(&b, "}}");
+    send_json(fd, status, http_reason(status), b.data ? b.data : "{}");
+    free(b.data);
+}
+
+/* POST /v1/messages (Anthropic Messages API) translated to the OpenAI-shaped
+ * upstream request, then converted back to Anthropic JSON or SSE. */
+static void handle_messages(api_server *s, int fd, const char *body, size_t body_len,
+                             int allow_failover) {
+    char *chat_body = NULL;
+    size_t chat_len = 0;
+    char cerr[256] = {0};
+    if (anthropic_to_chat_request(body, body_len, &chat_body, &chat_len, cerr,
+                                   sizeof(cerr)) < 0) {
+        send_anthropic_error(fd, 400, cerr[0] ? cerr : "invalid request");
+        return;
+    }
+    json_value *probe = json_parse(chat_body, chat_len);
+    if (!probe || probe->type != JSON_OBJ) {
+        if (probe) json_free(probe);
+        free(chat_body);
+        send_anthropic_error(fd, 400, "failed to build chat request");
+        return;
+    }
+    char model[128] = {0};
+    const char *model_str = json_obj_str(probe, "model");
+    if (model_str) snprintf(model, sizeof(model), "%s", model_str);
+    json_free(probe);
+
+    int status = 0;
+    char *up_body = NULL;
+    size_t up_len = 0;
+    shape_result *result = NULL;
+    char uerr[256] = {0};
+    int rc = warp_api_call_with_failover(s->pool, call_upstream, chat_body, chat_len, model,
+                                         allow_failover, &status, &up_body, &up_len,
+                                         &result, uerr, sizeof(uerr));
+    free(chat_body);
+    if (rc == -1) {
+        send_anthropic_error(fd, 400, uerr[0] ? uerr : "failed to shape request");
+        return;
+    }
+    if (rc == -2) {
+        send_anthropic_error(fd, 502, uerr[0] ? uerr : "upstream failed");
+        return;
+    }
+    if (status != 200) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "upstream status %d", status);
+        free(up_body);
+        if (result) shape_result_free(result);
+        send_anthropic_error(fd, status, msg);
+        return;
+    }
+
+    char *rewritten = NULL;
+    size_t rewritten_len = 0;
+    char rerr[256] = {0};
+    int looks_sse = up_body && memmem(up_body, up_len, "data:", 5) != NULL;
+    if (looks_sse)
+        rc = shape_rewrite_sse(result, up_body, up_len, &rewritten, &rewritten_len, rerr,
+                               sizeof(rerr));
+    else
+        rc = shape_rewrite_json(result, up_body, up_len, &rewritten, &rewritten_len, rerr,
+                               sizeof(rerr));
+    shape_result_free(result);
+    free(up_body);
+    if (rc < 0) {
+        send_anthropic_error(fd, 502, rerr[0] ? rerr : "failed to rewrite response");
+        return;
+    }
+
+    int stream = 0;
+    json_value *orig = json_parse(body, body_len);
+    if (orig) {
+        stream = json_obj_bool(orig, "stream", 0);
+        json_free(orig);
+    }
+
+    char *out = NULL;
+    size_t out_len = 0;
+    int frc;
+    if (stream)
+        frc = anthropic_sse_from_openai(rewritten, rewritten_len, model, &out, &out_len,
+                                        rerr, sizeof(rerr));
+    else
+        frc = anthropic_message_from_openai(rewritten, rewritten_len, model, &out, &out_len,
+                                            rerr, sizeof(rerr));
+    free(rewritten);
+    if (frc < 0) {
+        send_anthropic_error(fd, 502, rerr[0] ? rerr : "failed to convert response");
+        return;
+    }
+    send_http(fd, 200, "OK", stream ? "text/event-stream" : "application/json", out,
               out_len);
     free(out);
 }
@@ -656,7 +1050,9 @@ static void handle_conn(api_server *s, int fd) {
     } else if (!strcmp(head.method, "GET") && !strcmp(head.path, "/healthz")) {
         send_json(fd, 200, "OK", "{\"status\":\"ok\"}");
     } else if (!strcmp(head.method, "POST") && !strcmp(head.path, "/v1/chat/completions")) {
-        handle_chat(s, fd, body, body_len);
+        handle_chat(s, fd, body, body_len, !head.no_failover);
+    } else if (!strcmp(head.method, "POST") && !strcmp(head.path, "/v1/messages")) {
+        handle_messages(s, fd, body, body_len, !head.no_failover);
     } else {
         send_error_json(fd, 404, "Not Found", "unknown endpoint");
     }

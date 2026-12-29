@@ -166,6 +166,12 @@ static SSL *tls_connect(const http_transport *tr, const char *host, int timeout_
         SSL_CTX_free(ctx);
         return NULL;
     }
+    if (golden) {
+        /* Match the Bun ClientHello key_share profile: one classical
+         * keyshare (X25519), no ECH GREASE extension. */
+        SSL_set_enable_ech_grease(ssl, 0);
+        SSL_use_second_keyshare(ssl, 0);
+    }
     io->tr = tr;
     io->deadline_ms = (int64_t)(now_ms() + (uint64_t)timeout_ms);
 
@@ -203,8 +209,13 @@ static SSL *tls_connect(const http_transport *tr, const char *host, int timeout_
         int se = SSL_get_error(ssl, r);
         char b[160];
         long vr = SSL_get_verify_result(ssl);
-        if (vr != X509_V_OK) {
-            set_err(err, errlen, "TLS verify failed: %s", X509_verify_cert_error_string(vr));
+        /* X509_V_ERR_INVALID_CALL is BoringSSL's sentinel for "verification
+         * never completed" (handshake failed before the cert check ran), not
+         * a certificate rejection. Report it as a handshake failure with the
+         * real ssl_error instead of masking it. */
+        if (vr != X509_V_OK && vr != X509_V_ERR_INVALID_CALL) {
+            set_err(err, errlen, "TLS verify failed: %s (ssl_error=%d, %s)",
+                    X509_verify_cert_error_string(vr), se, ssl_err_string(b, sizeof(b)));
         } else {
             set_err(err, errlen, "TLS handshake failed (ssl_error=%d, %s)", se,
                     ssl_err_string(b, sizeof(b)));
