@@ -24,9 +24,15 @@ plus a minimal outbound TCP/IP stack inside the tunnel.
   ECDSA P-256 key generation + self-signed certificate, `PATCH /reg/<id>`
   enrollment (`key_type: secp256r1`, `tunnel_type: masque`), TLS 1.2/1.3 with
   SNI `consumer-masque.cloudflareclient.com` + ALPN `h2`, endpoint public-key
-  pinning, nghttp2 HTTP/2 `CONNECT` (`cf-connect-proto: cf-connect-ip`), QUIC
+  pinning, in-tree HTTP/2 `CONNECT` (`cf-connect-proto: cf-connect-ip`), QUIC
   varint + RFC 9297/9484 capsule framing (DATA capsule type 0 carries one IP
   packet).
+- `src/h2.c`, `src/h2.h`, `src/h2_huffman_table.h` — minimal HTTP/2 client
+  (RFC 7540: preface, SETTINGS/ACK, HEADERS/CONTINUATION, DATA with padding,
+  WINDOW_UPDATE, PING/ACK, GOAWAY, RST_STREAM, flow control) and HPACK
+  (RFC 7541: static/dynamic tables, Huffman decoding).
+Replaces libnghttp2 so the
+  binary has no external HTTP/2 dependency. Covered by `test/test_h2.c`.
 - `src/warp_exit.c` — one IO thread per exit owning the tunnel transport
   (WireGuard UDP socket or MASQUE HTTP/2 stream) and TCP stack; endpoint
   rotation, keepalive/rekey timers, probe via `https://1.1.1.1/cdn-cgi/trace`.
@@ -48,11 +54,13 @@ plus a minimal outbound TCP/IP stack inside the tunnel.
 
 ## Build
 
-Requires `libnghttp2` (headers + shared library; `pkg install libnghttp2` on Termux).
+No external HTTP/2 library is required: HTTP/2 + HPACK are in-tree (`src/h2.c`,
+`src/h2.h`, `src/h2_huffman_table.h`).
 
 ```sh
 ./build.sh warp-c          # -> ./warp-c
 ./build.sh test_pool_rotate
+./build.sh test_h2           # offline HTTP/2 framing + HPACK/Huffman tests
 ./build.sh test_masque       # offline varint/capsule/key/error tests
 ./build.sh test_anthropic    # offline Anthropic Messages <-> OpenAI conversion tests
 ./build.sh test_failover     # offline model failover/session classification tests

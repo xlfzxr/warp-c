@@ -13,11 +13,6 @@ if [ ! -f "$BSL/include/openssl/ssl.h" ] || [ ! -f "$BSL/lib/libssl.a" ] || \
   exit 1
 fi
 
-if [ ! -f "${PREFIX:-/data/data/com.termux/files/usr}/include/nghttp2/nghttp2.h" ]; then
-  echo "nghttp2 headers not found (run: pkg install libnghttp2)" >&2
-  exit 1
-fi
-
 mkdir -p build
 python3 - <<'PY' > build/embedded_assets.c
 def cstr(path):
@@ -66,10 +61,10 @@ link_bin() {
   esac
   # shellcheck disable=SC2086 # pthread_lib intentionally unquoted (may be empty)
   # shellcheck disable=SC2086 # SAN_FLAGS intentionally unquoted (may be empty)
-  "$CXX" -O2 $SAN_FLAGS "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" -lnghttp2 $pthread_lib -lm -o "$out"
+  "$CXX" -O2 $SAN_FLAGS "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" $pthread_lib -lm -o "$out"
 }
 
-CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/masque.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/anthropic.c src/api.c"
+CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/h2.c src/masque.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/anthropic.c src/api.c"
 CORE_OBJS=" build/embedded_assets.o"
 build_obj build/embedded_assets.c build/embedded_assets.o
 for s in $CORE_SRCS; do
@@ -108,8 +103,12 @@ elif [ "$TARGET" = "test_rotation" ]; then
   echo "built: build/test_rotation"
 elif [ "$TARGET" = "test_masque" ]; then
   build_obj test/test_masque.c build/test_masque.o
-  link_bin build/test_masque build/test_masque.o build/masque.o build/util.o build/reg.o build/json.o build/resolve.o build/tls_http.o
+  link_bin build/test_masque build/test_masque.o build/masque.o build/h2.o build/util.o build/reg.o build/json.o build/resolve.o build/tls_http.o
   echo "built: build/test_masque"
+elif [ "$TARGET" = "test_h2" ]; then
+  build_obj test/test_h2.c build/test_h2.o
+  link_bin build/test_h2 build/test_h2.o build/h2.o
+  echo "built: build/test_h2"
 elif [ "$TARGET" = "test_anthropic" ]; then
   build_obj test/test_anthropic.c build/test_anthropic.o
   link_bin build/test_anthropic build/test_anthropic.o build/anthropic.o build/json.o build/util.o
