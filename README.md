@@ -53,8 +53,11 @@ Requires `libnghttp2` (headers + shared library; `pkg install libnghttp2` on Ter
 ```sh
 ./build.sh warp-c          # -> ./warp-c
 ./build.sh test_pool_rotate
-./build.sh test_masque     # offline varint/capsule/key/error tests
-./build.sh test_anthropic  # offline Anthropic Messages <-> OpenAI conversion tests
+./build.sh test_masque       # offline varint/capsule/key/error tests
+./build.sh test_anthropic    # offline Anthropic Messages <-> OpenAI conversion tests
+./build.sh test_failover     # offline model failover/session classification tests
+./build.sh test_shape_tools  # offline tool mapping + argument translation tests
+./build.sh test_rotation     # offline /64 rotation/cooldown tests
 ```
 
 ## MASQUE quick test
@@ -72,6 +75,51 @@ HTTP/2 tunnel (each pool exit registers and enrolls its own ECDSA P-256 key):
 ```
 
 `start.sh` defaults to `MASQUE=1`; set `MASQUE=0` to use WireGuard over UDP.
+
+## Run with `warp` (Termux/Android)
+
+The `scripts/` directory holds the deployment helpers used on this device:
+
+- `scripts/start.sh` — start/stop/restart/status the `warp-c socks` service
+  (`MASQUE=1` default, SOCKS `1081`, sticky `1082-1085`, admin `1090`,
+  OpenAI/Anthropic API `8090`), waits for the listener, runs the tunnel test and
+  prints the model latency summary (`scripts/warp_model_latency.py`).
+- `scripts/warp` — one-command wrapper:
+  `warp [status|up|restart|stop|omp|opencode]`.
+- `scripts/warp_inject.py` — injects the `warp-c` provider into the `omp`
+  and `opencode` configs.
+- `scripts/warp_model_latency.py` — probes the omp provider models and prints
+  the fastest one (called by `warp restart`; `MODEL_BENCH=0` disables).
+
+Install (once):
+```sh
+ln -sf "$PWD/scripts/warp" "$HOME/bin/warp"
+ln -sf "$PWD/scripts/start.sh" "$HOME/start.sh"
+```
+
+Commands:
+```sh
+warp restart     # stop + start warp-c (MASQUE pool + SOCKS/HTTP + AI gateway 8090)
+warp status      # process status + admin log + /healthz of gateway 8090
+warp up          # alias for restart
+warp stop
+warp omp         # ensure warp-c is running, inject provider "warp-c" into
+                  # ~/.omp/agent/{models.yml,config.yml}, then exec omp
+warp opencode    # ensure warp-c is running, inject provider "warp-c" into
+                  # ~/.config/opencode/opencode.json, then exec opencode
+```
+
+`warp omp` writes `providers.warp-c` (`baseUrl: http://127.0.0.1:8090/v1`,
+8 models) and sets `modelRoles.default: warp-c/deepseek-v4.1-flash-free:high`.
+`warp opencode` sets `providers.warp-c.settings.baseURL` to
+`http://127.0.0.1:8090/v1` and adds the 8 models. Both keep other providers,
+plugins and MCP servers untouched, and back up each changed file as
+`<file>.bak-warp-<epoch>`.
+
+Environment overrides for `start.sh`: `MASQUE` (default 1; 0 = WireGuard),
+`MODEL_BENCH` (default 1), `PORT` (1081), `SIZE` (4), `STACK` (ipv6),
+`STICKY_PORTS` (1082-1085), `MAX_CLIENTS` (256), `ADMIN_PORT` (1090),
+`API_PORT` (8090), `WARP_DIR` (`$HOME/warp-c`), `MODEL_LATENCY_SCRIPT`.
 
 ## Local API (`--api-port`, default 8090 when passed by `start.sh`)
 

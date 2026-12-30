@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# warp — one-command for warp-c (SOCKS5 + AI gateway on 8090 + client wiring).
+# usage: warp [status|up|restart|stop|omp|opencode]
+#
+#   warp omp       -> ensure warp-c is running, inject provider "warp-c" into
+#                      ~/.omp/agent/{models.yml,config.yml}, then exec omp
+#   warp opencode  -> ensure warp-c is running, inject provider "warp-c" into
+#                      ~/.config/opencode/opencode.json, then exec opencode
+#
+# The AI gateway OpenCode uses IS warp-c's own API (127.0.0.1:8090/v1).
+# The opencode2api .sh scripts (start_working.sh / start_opencode.sh) are
+# LEGACY 8080 paths and are NOT used by warp.
+set -uo pipefail
+STAMP="$(date '+%H:%M:%S')"
+WARP_DIR="${WARP_DIR:-$HOME/warp-c}"
+SELF_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+SELF_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"
+INJECT="$SELF_DIR/warp_inject.py"
+if [ ! -f "$INJECT" ] && [ -f "$WARP_DIR/scripts/warp_inject.py" ]; then
+  INJECT="$WARP_DIR/scripts/warp_inject.py"
+fi
+
+cmd="${1:-status}"
+if [ $# -gt 0 ]; then shift; fi
+
+ensure_service() {
+  local pidfile="$WARP_DIR/socks.pid"
+  if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+    return 0
+  fi
+  echo "[$STAMP] warp-c belum jalan; menjalankan start.sh start..."
+  bash "$HOME/start.sh" start
+}
+
+case "$cmd" in
+  status)
+    echo "[$STAMP] warp status"
+    bash "$HOME/start.sh" status
+    echo ""
+    echo "Healthz (AI gateway 8090):"
+    curl -s --max-time 3 http://127.0.0.1:8090/healthz 2>&1 || echo "(not responding)"
+    echo ""
+    echo "Usage: warp up|restart|stop|omp|opencode"
+    ;;
+  up|start)
+    echo "[$STAMP] warp restart (fresh start of warp-c + AI gateway)"
+    bash "$HOME/start.sh" restart
+    ;;
+  restart)
+    echo "[$STAMP] warp restart"
+    bash "$HOME/start.sh" restart
+    ;;
+  stop)
+    echo "[$STAMP] warp stop"
+    bash "$HOME/start.sh" stop
+    ;;
+  omp)
+    ensure_service || exit 1
+    python3 "$INJECT" omp || exit 1
+    echo "[$STAMP] exec omp $*"
+    exec omp "$@"
+    ;;
+  opencode)
+    ensure_service || exit 1
+    python3 "$INJECT" opencode || exit 1
+    echo "[$STAMP] exec opencode $*"
+    exec opencode "$@"
+    ;;
+  *)
+    echo "usage: warp [status|up|restart|stop|omp|opencode]"
+    exit 1
+    ;;
+esac
