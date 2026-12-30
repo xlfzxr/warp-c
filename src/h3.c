@@ -555,6 +555,24 @@ static const nghttp3_callbacks h3_http_callbacks = {
     .stream_close2 = h3_http_stream_close,
 };
 
+/* The CONNECT-IP request has no body, but the request stream must stay open
+ * (no FIN): IP packets travel in QUIC DATAGRAM frames and control capsules may
+ * use the stream in both directions. Returning NGHTTP3_ERR_WOULDBLOCK from the
+ * data reader means "no data yet" instead of EOF (NULL reader = end of stream). */
+static nghttp3_ssize h3_request_read_data(nghttp3_conn *conn, int64_t stream_id,
+                                           nghttp3_vec *vec, size_t veccnt,
+                                           uint32_t *pflags, void *conn_user_data,
+                                           void *stream_user_data) {
+    (void)conn;
+    (void)stream_id;
+    (void)vec;
+    (void)veccnt;
+    (void)pflags;
+    (void)conn_user_data;
+    (void)stream_user_data;
+    return NGHTTP3_ERR_WOULDBLOCK;
+}
+
 static int h3_setup_http3(warp_h3 *h, char *err, size_t errlen) {
     if (h->h3) return 0;
     if (!h->conn) {
@@ -607,8 +625,9 @@ static int h3_setup_http3(warp_h3 *h, char *err, size_t errlen) {
         H3_NV("pq-enabled", "false"),
         H3_NV("user-agent", ""),
     };
+    static const nghttp3_data_reader request_dr = {.read_data = h3_request_read_data};
     rv = nghttp3_conn_submit_request(h->h3, h->stream_id, nva,
-                                      sizeof(nva) / sizeof(nva[0]), NULL, NULL);
+                                      sizeof(nva) / sizeof(nva[0]), &request_dr, NULL);
     if (rv != 0) {
         h3_set_err(err, errlen, "nghttp3_conn_submit_request: %s", nghttp3_strerror(rv));
         return -1;
