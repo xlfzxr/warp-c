@@ -91,11 +91,12 @@ static int cmd_trace(const char *stack) {
     return 0;
 }
 
-static int cmd_masque_trace(const char *stack) {
+static int cmd_masque_trace(const char *stack, int transport) {
     warp_registration reg;
     warp_masque_identity mid;
     char err[256] = {0};
     int retry = 0;
+    const char *proto = transport == WARP_MASQUE_TRANSPORT_H3 ? "HTTP/3 (QUIC)" : "HTTP/2";
     uint64_t t0 = now_ms();
     printf("registering WARP device + enrolling MASQUE key...\n");
     fflush(stdout);
@@ -108,7 +109,7 @@ static int cmd_masque_trace(const char *stack) {
            mid.endpoint_v4, mid.endpoint_v6);
     fflush(stdout);
     t0 = now_ms();
-    warp_exit *e = warp_exit_create_masque(&reg, &mid, stack, err, sizeof(err));
+    warp_exit *e = warp_exit_create_masque_ex(&reg, &mid, stack, transport, err, sizeof(err));
     if (!e) {
         printf("masque exit create failed: %s\n", err);
         return 1;
@@ -120,8 +121,8 @@ static int cmd_masque_trace(const char *stack) {
         warp_exit_destroy(e);
         return 1;
     }
-    printf("MASQUE tunnel OK in %llums via %s\n", (unsigned long long)(now_ms() - t0),
-           warp_exit_endpoint(e));
+    printf("MASQUE tunnel OK in %llums via %s (%s)\n",
+           (unsigned long long)(now_ms() - t0), warp_exit_endpoint(e), proto);
     fflush(stdout);
     t0 = now_ms();
     char egress[128] = {0};
@@ -302,14 +303,16 @@ static void usage(const char *prog) {
     printf("usage: %s <command> [options]\n"
            "  regtest                               register one WARP device\n"
            "  trace [ipv6|ipv4|dual]                register + tunnel + probe trace\n"
-           "  masque-trace [ipv6|ipv4|dual]         register + MASQUE (HTTP/2) tunnel + probe trace\n"
-           "  pool [--size N] [--stack S] [--masque] create pool, preload, print snapshot\n"
+           "  masque-trace [ipv6|ipv4|dual] [--http3] register + MASQUE tunnel + probe trace\n"
+           "  pool [--size N] [--stack S] [--masque] [--masque-http3]\n"
+           "                                        create pool, preload, print snapshot\n"
            "  socks [--port P] [--size N] [--stack S] [--sticky-ports A-B,C]\n"
            "        [--max-clients N] [--admin-port P] [--http-port P] [--api-port P]\n"
            "        [--require-auth] [--allow-users LIST] [--idle-timeout SEC]\n"
-           "        [--wait-preload-ms N] [--wait-full] [--masque]\n"
-           "        --masque uses MASQUE CONNECT-IP over HTTP/2 (TLS 443) exits\n"
-           "        instead of WireGuard over UDP.\n"
+           "        [--wait-preload-ms N] [--wait-full] [--masque] [--masque-http3]\n"
+           "        --masque uses MASQUE CONNECT-IP exits instead of WireGuard over\n"
+           "        UDP; the default is HTTP/2 over TLS/TCP 443, and --masque-http3\n"
+           "        selects HTTP/3 over QUIC/UDP 443 (masque-trace: --http3).\n"
            "        [--dns-mode system|doh|server|auto] [--dns-server HOST[:PORT]]\n"
            "        [--doh-host HOST] [--doh-path PATH] [--dns-cache-sec N]\n"
            "        [--dns-tunnel] [--rotate-after-sec N] [--rotate-max-leases N]\n"
@@ -352,8 +355,24 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (!strcmp(cmd, "regtest")) return cmd_regtest();
     if (!strcmp(cmd, "trace")) return cmd_trace(argc > 2 ? argv[2] : "ipv6");
-    if (!strcmp(cmd, "masque-trace"))
-        return cmd_masque_trace(argc > 2 ? argv[2] : "ipv6");
+    if (!strcmp(cmd, "masque-trace")) {
+        const char *mstack = "ipv6";
+        int transport = WARP_MASQUE_TRANSPORT_H2;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--http3")) {
+                transport = WARP_MASQUE_TRANSPORT_H3;
+            } else if (!strcmp(argv[i], "--http2")) {
+                transport = WARP_MASQUE_TRANSPORT_H2;
+            } else if (argv[i][0] == '-') {
+                printf("unknown argument: %s\n", argv[i]);
+                usage(argv[0]);
+                return 1;
+            } else {
+                mstack = argv[i];
+            }
+        }
+        return cmd_masque_trace(mstack, transport);
+    }
 
     int size = 2;
     int port = 1081;
@@ -366,6 +385,7 @@ int main(int argc, char **argv) {
     int wait_preload_ms = 30000;
     int wait_full = 0;
     int masque = 0;
+    int masque_http3 = 0;
     const char *dns_mode_str = NULL;
     const char *dns_server = NULL;
     const char *doh_host = NULL;
@@ -413,6 +433,9 @@ int main(int argc, char **argv) {
             wait_full = 1;
         } else if (!strcmp(argv[i], "--masque")) {
             masque = 1;
+        } else if (!strcmp(argv[i], "--masque-http3")) {
+            masque = 1;
+            masque_http3 = 1;
         } else if (!strcmp(argv[i], "--dns-mode") && i + 1 < argc) {
             dns_mode_str = argv[++i];
         } else if (!strcmp(argv[i], "--dns-server") && i + 1 < argc) {
@@ -468,6 +491,8 @@ int main(int argc, char **argv) {
     if (egress_cooldown_max_provided)
         pool_cfg.cooldown_max_ms = (uint64_t)egress_cooldown_max_sec * 1000ULL;
     pool_cfg.masque = masque;
+    pool_cfg.masque_transport =
+        masque_http3 ? WARP_MASQUE_TRANSPORT_H3 : WARP_MASQUE_TRANSPORT_H2;
     /* Configure the DNS resolution layer before any pool/registration work. */
     {
         warp_dns_config dc;

@@ -1,9 +1,10 @@
 # warp-c
 
 Standalone pure C Cloudflare WARP client with its own vendored BoringSSL
-(`vendor/boringssl`, a local copy — no external project or symlink required).
-No root, no TUN: userspace WireGuard over UDP (and MASQUE over HTTP/2 TLS)
-plus a minimal outbound TCP/IP stack inside the tunnel.
+(`vendor/boringssl`, a local copy — no external project or symlink required)
+plus vendored ngtcp2 + nghttp3 for QUIC/HTTP/3. No root, no TUN: userspace
+WireGuard over UDP (and MASQUE over HTTP/2 TLS or HTTP/3 QUIC) plus a minimal
+outbound TCP/IP stack inside the tunnel.
 
 ## Components
 
@@ -20,13 +21,24 @@ plus a minimal outbound TCP/IP stack inside the tunnel.
   `test/test_shape_tools.c`.
 - `src/tcp.c` — minimal userspace IPv6/IPv4 TCP stack (active open, MSS option,
   retransmit, OOO reassembly, window updates, half-close).
-- `src/masque.c` — MASQUE CONNECT-IP client for Cloudflare WARP over HTTP/2:
-  ECDSA P-256 key generation + self-signed certificate, `PATCH /reg/<id>`
-  enrollment (`key_type: secp256r1`, `tunnel_type: masque`), TLS 1.2/1.3 with
-  SNI `consumer-masque.cloudflareclient.com` + ALPN `h2`, endpoint public-key
-  pinning, in-tree HTTP/2 `CONNECT` (`cf-connect-proto: cf-connect-ip`), QUIC
-  varint + RFC 9297/9484 capsule framing (DATA capsule type 0 carries one IP
-  packet).
+- `src/masque.c` — MASQUE CONNECT-IP client for Cloudflare WARP over HTTP/2
+  (`warp_masque_connect`, default) or HTTP/3 (`warp_masque_connect_ex` with
+  `WARP_MASQUE_TRANSPORT_H3`): ECDSA P-256 key generation + self-signed
+  certificate, `PATCH /reg/<id>` enrollment (`key_type: secp256r1`,
+  `tunnel_type: masque`), TLS with SNI `consumer-masque.cloudflareclient.com`,
+  endpoint public-key pinning, HTTP/2 `CONNECT` (`cf-connect-proto:
+  cf-connect-ip`) or HTTP/3 extended CONNECT (`:protocol: cf-connect-ip`),
+  QUIC varint + RFC 9297/9484 capsule framing (DATA capsule type 0 carries one
+  IP packet on HTTP/2; QUIC DATAGRAM frames carry IP packets on HTTP/3).
+- `src/h3.c`, `src/h3.h` — HTTP/3 (QUIC) CONNECT-IP transport built on the
+  vendored ngtcp2 1.27.1 + nghttp3 1.20.0 (`vendor/ngtcp2`, `vendor/nghttp3`)
+  with ngtcp2's BoringSSL crypto backend. ALPN `h3`, TLS 1.3 handshake through
+  `SSL_set_quic_method`, endpoint pin verification before the request is
+  submitted, H3 control + QPACK streams, extended `CONNECT` request with
+  `:protocol: cf-connect-ip` / `cf-connect-proto: cf-connect-ip` /
+  `pq-enabled: false` / `user-agent: ""`, HTTP/3 datagrams (`SETTINGS_H3_DATAGRAM`
+  0x33=1) carrying `varint(quarter stream ID) + varint(context ID 0) + IP packet`,
+  and request-stream capsules. Covered by `test/test_h3.c`.
 - `src/h2.c`, `src/h2.h`, `src/h2_huffman_table.h` — minimal HTTP/2 client
   (RFC 7540: preface, SETTINGS/ACK, HEADERS/CONTINUATION, DATA with padding,
   WINDOW_UPDATE, PING/ACK, GOAWAY, RST_STREAM, flow control) and HPACK
@@ -55,12 +67,15 @@ Replaces libnghttp2 so the
 ## Build
 
 No external HTTP/2 library is required: HTTP/2 + HPACK are in-tree (`src/h2.c`,
-`src/h2.h`, `src/h2_huffman_table.h`).
+`src/h2.h`, `src/h2_huffman_table.h`). The QUIC/HTTP/3 stack is vendored under
+`vendor/ngtcp2` and `vendor/nghttp3` (compiled by `build.sh` with the vendored
+BoringSSL).
 
 ```sh
 ./build.sh warp-c          # -> ./warp-c
 ./build.sh test_pool_rotate
 ./build.sh test_h2           # offline HTTP/2 framing + HPACK/Huffman tests
+./build.sh test_h3           # offline HTTP/3 datagram/version/validation tests
 ./build.sh test_masque       # offline varint/capsule/key/error tests
 ./build.sh test_anthropic    # offline Anthropic Messages <-> OpenAI conversion tests
 ./build.sh test_failover     # offline model failover/session classification tests
@@ -71,18 +86,24 @@ No external HTTP/2 library is required: HTTP/2 + HPACK are in-tree (`src/h2.c`,
 ## MASQUE quick test
 
 ```sh
-./warp-c masque-trace ipv6   # register + enroll MASQUE key + HTTP/2 CONNECT-IP + /cdn-cgi/trace
+./warp-c masque-trace ipv6            # register + enroll MASQUE key + HTTP/2 CONNECT-IP + /cdn-cgi/trace
+./warp-c masque-trace --http3 ipv6    # same over QUIC/HTTP/3 (UDP 443)
 ```
 
 `pool` and `socks` accept `--masque` to create every exit as a MASQUE CONNECT-IP
-HTTP/2 tunnel (each pool exit registers and enrolls its own ECDSA P-256 key):
+tunnel (each pool exit registers and enrolls its own ECDSA P-256 key). The
+default transport is HTTP/2 over TLS/TCP 443; `--masque-http3` selects HTTP/3
+over QUIC/UDP 443:
 
 ```sh
 ./warp-c pool --size 2 --masque
+./warp-c pool --size 2 --masque-http3
 ./warp-c socks --masque --port 1081 --size 4 --sticky-ports 1082-1085
+./warp-c socks --masque-http3 --port 1081 --size 4 --sticky-ports 1082-1085
 ```
 
-`start.sh` defaults to `MASQUE=1`; set `MASQUE=0` to use WireGuard over UDP.
+`start.sh` defaults to `MASQUE=1` (HTTP/2); set `MASQUE=0` to use WireGuard over
+UDP, or `MASQUE_HTTP3=1` to use HTTP/3 (QUIC/UDP) for MASQUE.
 
 ## Run with `warp` (Termux/Android)
 
@@ -125,6 +146,7 @@ plugins and MCP servers untouched, and back up each changed file as
 `<file>.bak-warp-<epoch>`.
 
 Environment overrides for `start.sh`: `MASQUE` (default 1; 0 = WireGuard),
+`MASQUE_HTTP3` (default 0; 1 = MASQUE over HTTP/3 QUIC/UDP),
 `MODEL_BENCH` (default 1), `PORT` (1081), `SIZE` (4), `STACK` (ipv6),
 `STICKY_PORTS` (1082-1085), `MAX_CLIENTS` (256), `ADMIN_PORT` (1090),
 `API_PORT` (8090), `WARP_DIR` (`$HOME/warp-c`), `MODEL_LATENCY_SCRIPT`.
@@ -426,6 +448,25 @@ req ts_ms=<realtime_ms> listener=<port> sticky=<key or -> exit=<index> target=<h
   direct / ~13s with hostname failover, probe ~0.2s, `warp=on`); production
   restarted on the new binary: `/healthz` ok, curl via 1081 and sticky 1082
   both `warp=on` on distinct egresses, API `/v1/models` OK.
+
+- HTTP/3 MASQUE (Dec 30 2026): vendored ngtcp2 1.27.1 + nghttp3 1.20.0 with the
+  BoringSSL crypto backend (`warp_h3_version()` -> `ngtcp2 1.27.1 / nghttp3 1.20.0`).
+  Live `./warp-c masque-trace --http3 ipv6`:
+  `MASQUE tunnel OK in 1519ms via 162.159.198.2:443 (HTTP/3 (QUIC))` then
+  `PROBE OK in 4253ms: egress=2a09:bac1:34a0:50::23:47f`; `--http3 ipv4`
+  (egress `104.28.215.132`) and `--http3 dual` also passed; `masque-trace ipv6`
+  (HTTP/2) still passes (no regression). `pool --size 1 --masque-http3` became
+  ready with `active=1` and a WARP egress; `socks --masque-http3 --port 1301
+  --size 1` served both `curl -x socks5h://127.0.0.1:1301` and
+  `curl -x http://127.0.0.1:1301` to `https://www.cloudflare.com/cdn-cgi/trace`
+  (`warp=on`, `colo=SIN`) with `/healthz` `{"ok":true,"active":1,...}`.
+  Invalid: `./warp-c masque-trace --http3 bogus` ->
+  `masque exit create failed: unsupported stack bogus` (exit 1). `test_h3`
+  passes (version, QUIC TLS ctx, datagram encode/decode incl. varint boundaries
+  63/64/16384, truncated/empty invalid inputs, connect validation, NULL handling)
+  and all offline tests (`test_h2`, `test_masque`, `test_rotation`,
+  `test_shape_tools`, `test_anthropic`, `test_failover`, `test_pool_rotate`,
+  `test_dns`) still pass.
 
 ## Roadmap
 

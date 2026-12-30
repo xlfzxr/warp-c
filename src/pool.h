@@ -34,7 +34,8 @@ typedef struct {
     int max_leases;              /* proactive retire after this many leases */
     uint64_t cooldown_ms;        /* base /64 cooldown on retire */
     uint64_t cooldown_max_ms;    /* cap for strike-escalated cooldown; 0 = uncapped */
-    int masque;                  /* 1 = MASQUE CONNECT-IP over HTTP/2 exits */
+    int masque;                  /* 1 = MASQUE CONNECT-IP exits */
+    int masque_transport;       /* WARP_MASQUE_TRANSPORT_H2 (default) or _H3 */
 } warp_pool_config;
 
 warp_pool_config warp_pool_default_config(void);

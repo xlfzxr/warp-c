@@ -341,7 +341,10 @@ static void process_timers(warp_exit *e, uint64_t now) {
 
 static int next_timer_ms(warp_exit *e, uint64_t now) {
     if (e->failed) return -1;
-    if (e->is_masque) return -1;
+    if (e->is_masque) {
+        if (!e->masque) return -1;
+        return warp_masque_next_timer_ms(e->masque);
+    }
     uint64_t hs_last = wg_handshake_last_sent(e->wg);
     uint64_t due = 0;
     int has = 0;
@@ -429,6 +432,15 @@ static void *io_thread(void *arg) {
                     pthread_cond_broadcast(&e->cond);
                 }
             }
+            if (!e->failed && e->masque) {
+                char merr[256] = {0};
+                if (warp_masque_tick(e->masque, merr, sizeof(merr)) < 0) {
+                    e->failed = 1;
+                    snprintf(e->last_error, sizeof(e->last_error), "%s",
+                             merr[0] ? merr : "MASQUE tunnel failed");
+                    pthread_cond_broadcast(&e->cond);
+                }
+            }
         } else if (udp_fd >= 0 && e->udp_fd == udp_fd && (pfds[0].revents & POLLIN)) {
             for (;;) {
                 uint8_t buf[4096];
@@ -446,7 +458,8 @@ static void *io_thread(void *arg) {
 
 static warp_exit *warp_exit_create_ex(const warp_registration *reg,
                                        const warp_masque_identity *masque,
-                                       const char *stack, char *err, size_t errlen) {
+                                       int masque_transport, const char *stack, char *err,
+                                       size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (!reg) {
         set_err(err, errlen, "no registration");
@@ -518,7 +531,7 @@ static warp_exit *warp_exit_create_ex(const warp_registration *reg,
 
     if (masque) {
         e->is_masque = 1;
-        e->masque = warp_masque_connect(masque, err, errlen);
+        e->masque = warp_masque_connect_ex(masque, masque_transport, err, errlen);
         if (!e->masque) {
             close(e->wake_pipe[0]);
             close(e->wake_pipe[1]);
@@ -577,17 +590,25 @@ static warp_exit *warp_exit_create_ex(const warp_registration *reg,
 
 warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, char *err,
                             size_t errlen) {
-    return warp_exit_create_ex(reg, NULL, stack, err, errlen);
+    return warp_exit_create_ex(reg, NULL, WARP_MASQUE_TRANSPORT_H2, stack, err, errlen);
+}
+
+warp_exit *warp_exit_create_masque_ex(const warp_registration *reg,
+                                       const warp_masque_identity *masque,
+                                       const char *stack, int masque_transport, char *err,
+                                       size_t errlen) {
+    if (!masque) {
+        set_err(err, errlen, "no MASQUE identity");
+        return NULL;
+    }
+    return warp_exit_create_ex(reg, masque, masque_transport, stack, err, errlen);
 }
 
 warp_exit *warp_exit_create_masque(const warp_registration *reg,
                                     const warp_masque_identity *masque,
                                     const char *stack, char *err, size_t errlen) {
-    if (!masque) {
-        set_err(err, errlen, "no MASQUE identity");
-        return NULL;
-    }
-    return warp_exit_create_ex(reg, masque, stack, err, errlen);
+    return warp_exit_create_masque_ex(reg, masque, stack, WARP_MASQUE_TRANSPORT_H2, err,
+                                       errlen);
 }
 
 void warp_exit_destroy(warp_exit *e) {

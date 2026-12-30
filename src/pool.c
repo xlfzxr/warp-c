@@ -93,6 +93,7 @@ struct warp_pool {
     pthread_cond_t cond;
     char stack[16];
     int masque;
+    int masque_transport;
     int size;
     int preload;
     pool_entry *entries;
@@ -147,10 +148,13 @@ static void wait_cond_until(warp_pool *p, uint64_t deadline_ms) {
 
 warp_pool_config warp_pool_default_config(void) {
     warp_pool_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
     cfg.max_exit_age_ms = MAX_EXIT_AGE_DEFAULT_MS;
     cfg.max_leases = 0;
     cfg.cooldown_ms = EGRESS_COOLDOWN_DEFAULT_MS;
     cfg.cooldown_max_ms = EGRESS_COOLDOWN_MAX_DEFAULT_MS;
+    cfg.masque = 0;
+    cfg.masque_transport = WARP_MASQUE_TRANSPORT_H2;
     return cfg;
 }
 
@@ -364,9 +368,10 @@ static int desired_locked(warp_pool *p) {
 }
 
 /* Registration + tunnel + handshake + probe. Runs without the pool lock. */
-static warp_exit *make_exit(const char *stack, int masque, char *egress, size_t egcap,
-                            char *key, size_t keycap, int *retry_after, int *handshake_ms,
-                            char *err, size_t errlen) {
+static warp_exit *make_exit(const char *stack, int masque, int masque_transport,
+                            char *egress, size_t egcap, char *key, size_t keycap,
+                            int *retry_after, int *handshake_ms, char *err,
+                            size_t errlen) {
     *retry_after = 0;
     if (handshake_ms) *handshake_ms = 0;
     warp_registration reg;
@@ -380,7 +385,8 @@ static warp_exit *make_exit(const char *stack, int masque, char *egress, size_t 
             set_err(err, errlen, "register: %s", local_err);
             return NULL;
         }
-        e = warp_exit_create_masque(&reg, &mid, stack, local_err, sizeof(local_err));
+        e = warp_exit_create_masque_ex(&reg, &mid, stack, masque_transport, local_err,
+                                        sizeof(local_err));
     } else {
         if (warp_register(&reg, &retry, local_err, sizeof(local_err)) < 0) {
             *retry_after = retry;
@@ -606,8 +612,9 @@ static void *pool_worker(void *arg) {
         char key[128] = {0};
         int retry = 0;
         int hs_ms = 0;
-        warp_exit *e = make_exit(p->stack, p->masque, egress, sizeof(egress), key,
-                                 sizeof(key), &retry, &hs_ms, err, sizeof(err));
+        warp_exit *e = make_exit(p->stack, p->masque, p->masque_transport, egress,
+                                 sizeof(egress), key, sizeof(key), &retry, &hs_ms, err,
+                                 sizeof(err));
 
         pthread_mutex_lock(&p->mu);
         p->refilling = 0;
@@ -719,6 +726,9 @@ warp_pool *warp_pool_create_ex(int size, const char *stack, const warp_pool_conf
     if (p->preload < 1) p->preload = 1;
     p->cfg = sanitize_pool_config(cfg);
     p->masque = p->cfg.masque ? 1 : 0;
+    p->masque_transport = p->cfg.masque_transport == WARP_MASQUE_TRANSPORT_H3
+                               ? WARP_MASQUE_TRANSPORT_H3
+                               : WARP_MASQUE_TRANSPORT_H2;
     p->started_ms = now_ms();
     /* windowed error rate initialization */
     p->windowed_error_head = 0;
@@ -733,8 +743,9 @@ warp_pool *warp_pool_create_ex(int size, const char *stack, const warp_pool_conf
     uint64_t deadline = now_ms() + 90000;
     for (;;) {
         int retry = 0;
-        first = make_exit(p->stack, p->masque, egress, sizeof(egress), key, sizeof(key),
-                           &retry, &first_hs_ms, local_err, sizeof(local_err));
+        first = make_exit(p->stack, p->masque, p->masque_transport, egress,
+                           sizeof(egress), key, sizeof(key), &retry, &first_hs_ms,
+                           local_err, sizeof(local_err));
         if (first) break;
         uint64_t now = now_ms();
         if (now >= deadline) {

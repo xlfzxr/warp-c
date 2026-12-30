@@ -49,19 +49,34 @@ int warp_masque_generate_key(char *private_b64, size_t priv_cap, char *public_b6
 int warp_masque_register(warp_registration *reg, warp_masque_identity *id,
                           int *retry_after_sec, char *err, size_t errlen);
 
+/* Transport selection for warp_masque_connect_ex(). */
+#define WARP_MASQUE_TRANSPORT_H2 0 /* TLS + HTTP/2 over TCP (default) */
+#define WARP_MASQUE_TRANSPORT_H3 1 /* QUIC + HTTP/3 over UDP */
+
 /* Connect a MASQUE CONNECT-IP tunnel over TLS + HTTP/2 on port 443. */
 warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size_t errlen);
+/* Same as warp_masque_connect, with explicit transport (WARP_MASQUE_TRANSPORT_H2
+ * or WARP_MASQUE_TRANSPORT_H3). */
+warp_masque *warp_masque_connect_ex(const warp_masque_identity *id, int transport,
+                                     char *err, size_t errlen);
 void warp_masque_close(warp_masque *m);
 int warp_masque_fd(const warp_masque *m);
+int warp_masque_transport(const warp_masque *m);
 
-/* Read incoming HTTP/2 DATA and deliver each complete IP packet via on_packet. */
+/* Read incoming HTTP/2 DATA / QUIC packets and deliver each complete IP packet
+ * via on_packet. */
 int warp_masque_read(warp_masque *m,
                       int (*on_packet)(void *ctx, const uint8_t *pkt, size_t len),
                       void *ctx, char *err, size_t errlen);
 
-/* Send one IP packet as a CONNECT-IP DATA capsule (type 0). */
+/* Send one IP packet as a CONNECT-IP DATA capsule (type 0) / QUIC DATAGRAM. */
 int warp_masque_send_packet(warp_masque *m, const uint8_t *pkt, size_t len, char *err,
                              size_t errlen);
+
+/* Transport timer hooks. HTTP/2 returns -1 / 0 (no timers); HTTP/3 drives QUIC
+ * expiry, retransmissions and keep-alives. */
+int warp_masque_next_timer_ms(const warp_masque *m);
+int warp_masque_tick(warp_masque *m, char *err, size_t errlen);
 
 const char *warp_masque_endpoint(const warp_masque *m);
 

@@ -141,8 +141,14 @@ Files: `src/warp_exit.c`, `src/pool.c`, new `src/resolve.c/.h` if needed.
 
 - MASQUE: CONNECT-IP over HTTP/2 (TLS 443, `cf-connect-proto: cf-connect-ip`)
   implemented in `src/masque.c`, `warp_exit_create_masque()`, and
-  `warp-c masque-trace`. HTTP/3 (QUIC) still not implemented; defer unless
-  needed.
+  `warp-c masque-trace`. HTTP/3 (QUIC) is now implemented too (Dec 30 2026):
+  `src/h3.c`/`src/h3.h` on vendored ngtcp2 1.27.1 + nghttp3 1.20.0 with the
+  BoringSSL crypto backend (`vendor/ngtcp2`, `vendor/nghttp3`), selected via
+  `warp_masque_connect_ex(..., WARP_MASQUE_TRANSPORT_H3, ...)`,
+  `warp-c masque-trace --http3`, `--masque-http3` on `pool`/`socks`, or
+  `MASQUE_HTTP3=1` in `scripts/start.sh`. Live-verified against Cloudflare's
+  MASQUE endpoint (`162.159.198.2:443`, UDP/QUIC) with probe egress `warp=on`;
+  HTTP/2 remains the default transport and fallback.
 - System VPN/TUN: not feasible on Termux without root; would require Android
   `VpnService` app wrapper — separate project.
 - Account tier management (WARP+/Zero Trust): not needed for current rotation

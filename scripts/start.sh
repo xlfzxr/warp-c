@@ -6,8 +6,10 @@ WARP_DIR="${WARP_DIR:-$HOME/warp-c}"
 PORT="${PORT:-1081}"
 SIZE="${SIZE:-4}"
 STACK="${STACK:-ipv6}"
-# 1 = MASQUE CONNECT-IP over HTTP/2 (TLS 443); 0 = WireGuard over UDP.
+# 1 = MASQUE CONNECT-IP (HTTP/2 over TLS 443 by default); 0 = WireGuard over UDP.
 MASQUE="${MASQUE:-1}"
+# 1 = MASQUE CONNECT-IP over HTTP/3 (QUIC/UDP 443) instead of HTTP/2 (requires MASQUE=1).
+MASQUE_HTTP3="${MASQUE_HTTP3:-0}"
 # 1 = after start, probe omp provider models and log the fastest response.
 MODEL_BENCH="${MODEL_BENCH:-1}"
 STICKY_PORTS="${STICKY_PORTS-1082-1085}"
@@ -69,9 +71,12 @@ start_server() {
     echo "[..] building warp-c..."
     (cd "$WARP_DIR" && ./build.sh warp-c) || return 1
   fi
-  echo "[..] starting warp-c socks on 127.0.0.1:$PORT (size=$SIZE stack=$STACK masque=$MASQUE sticky_ports=${STICKY_PORTS:-none} max_clients=$MAX_CLIENTS admin_port=${ADMIN_PORT:-off} rotate_after_sec=${ROTATE_AFTER_SEC:-1800(default)})..."
+  echo "[..] starting warp-c socks on 127.0.0.1:$PORT (size=$SIZE stack=$STACK masque=$MASQUE masque_http3=$MASQUE_HTTP3 sticky_ports=${STICKY_PORTS:-none} max_clients=$MAX_CLIENTS admin_port=${ADMIN_PORT:-off} rotate_after_sec=${ROTATE_AFTER_SEC:-1800(default)})..."
   args=(socks --port "$PORT" --size "$SIZE" --stack "$STACK" --max-clients "$MAX_CLIENTS")
-  if [ "$MASQUE" = 1 ]; then args+=(--masque); fi
+  if [ "$MASQUE" = 1 ]; then
+    args+=(--masque)
+    if [ "$MASQUE_HTTP3" = 1 ]; then args+=(--masque-http3); fi
+  fi
   if [ -n "$STICKY_PORTS" ]; then args+=(--sticky-ports "$STICKY_PORTS"); fi
   if [ "$REQUIRE_AUTH" = 1 ] || [ -n "$ALLOW_USERS" ]; then args+=(--require-auth); fi
   if [ -n "$ALLOW_USERS" ]; then args+=(--allow-users "$ALLOW_USERS"); fi

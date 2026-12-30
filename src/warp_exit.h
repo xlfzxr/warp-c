@@ -26,6 +26,12 @@ warp_exit *warp_exit_create(const warp_registration *reg, const char *stack, cha
 warp_exit *warp_exit_create_masque(const warp_registration *reg,
                                     const warp_masque_identity *masque,
                                     const char *stack, char *err, size_t errlen);
+/* Same as warp_exit_create_masque, with explicit MASQUE transport
+ * (WARP_MASQUE_TRANSPORT_H2 or WARP_MASQUE_TRANSPORT_H3). */
+warp_exit *warp_exit_create_masque_ex(const warp_registration *reg,
+                                       const warp_masque_identity *masque,
+                                       const char *stack, int masque_transport, char *err,
+                                       size_t errlen);
 void warp_exit_destroy(warp_exit *e);
 
 /* Wait until the WireGuard handshake completes (rotating endpoints on timeout). */

@@ -1,5 +1,6 @@
 #include "masque.h"
 #include "h2.h"
+#include "h3.h"
 #include "json.h"
 #include "util.h"
 
@@ -40,6 +41,8 @@ struct warp_masque {
     SSL *ssl;
     int fd;
     warp_h2 *h2;
+    int transport; /* WARP_MASQUE_TRANSPORT_H2 or _H3 */
+    warp_h3 *h3;
 
     uint8_t *rx;
     size_t rx_len, rx_cap;
@@ -630,6 +633,84 @@ static void masque_reset_io(warp_masque *m) {
     m->rx_len = 0;
 }
 
+static int masque_check_pin(SSL *ssl, EVP_PKEY *peer_key, char *err, size_t errlen) {
+    X509 *got = SSL_get_peer_certificate(ssl);
+    if (!got) {
+        set_err(err, errlen, "endpoint sent no certificate");
+        return -1;
+    }
+    EVP_PKEY *got_key = X509_get0_pubkey(got);
+    int match = got_key && EVP_PKEY_cmp(got_key, peer_key) == 1;
+    if (getenv("WARP_DEBUG")) {
+        char got_b64[256] = {0}, exp_b64[256] = {0};
+        uint8_t *p = NULL;
+        int n = got_key ? i2d_PUBKEY(got_key, &p) : -1;
+        if (n > 0 && base64_encode(p, (size_t)n, got_b64, sizeof(got_b64)) == 0)
+            got_b64[0] = 0;
+        if (p) OPENSSL_free(p);
+        p = NULL;
+        n = i2d_PUBKEY(peer_key, &p);
+        if (n > 0 && base64_encode(p, (size_t)n, exp_b64, sizeof(exp_b64)) == 0)
+            exp_b64[0] = 0;
+        if (p) OPENSSL_free(p);
+        fprintf(stderr, "[masque] pin check: match=%d selfcmp=%d\n[masque] got spki=%s\n[masque] exp spki=%s\n",
+                match, got_key ? EVP_PKEY_cmp(got_key, got_key) : -99, got_b64, exp_b64);
+    }
+    X509_free(got);
+    if (!match) {
+        set_err(err, errlen, "endpoint public key mismatch");
+        return -1;
+    }
+    return 0;
+}
+
+static int masque_h3_verify_peer(void *ctx, SSL *ssl, char *err, size_t errlen) {
+    return masque_check_pin(ssl, ctx, err, errlen);
+}
+
+static int masque_dial_h3(warp_masque *m, const char *host, EVP_PKEY *pkey,
+                           EVP_PKEY *peer_key, X509 *cert, char *err, size_t errlen) {
+    SSL_CTX *ctx = warp_h3_ssl_ctx_new(err, errlen);
+    if (!ctx) return -1;
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        SSL_CTX_free(ctx);
+        set_err(err, errlen, "create TLS connection failed");
+        return -1;
+    }
+    if (SSL_set_tlsext_host_name(ssl, MASQUE_SNI) != 1) {
+        set_err(err, errlen, "TLS set SNI failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    static const uint8_t alpn_h3[] = {2, 'h', '3'};
+    if (SSL_set_alpn_protos(ssl, alpn_h3, sizeof(alpn_h3)) != 0) {
+        set_err(err, errlen, "TLS set ALPN failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (SSL_use_certificate(ssl, cert) != 1 ||
+        SSL_use_PrivateKey(ssl, pkey) != 1) {
+        set_err(err, errlen, "TLS client certificate/key failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    SSL_set_connect_state(ssl);
+    warp_h3_config cfg = {
+        .host = host,
+        .port = MASQUE_PORT,
+        .ssl_ctx = ctx,
+        .ssl = ssl,
+        .verify_peer = masque_h3_verify_peer,
+        .verify_ctx = peer_key,
+    };
+    m->h3 = warp_h3_connect(&cfg, err, errlen);
+    return m->h3 ? 0 : -1;
+}
+
 static int masque_dial_endpoint(warp_masque *m, const char *host, EVP_PKEY *pkey,
                                  EVP_PKEY *peer_key, X509 *cert, char *err,
                                  size_t errlen) {
@@ -670,33 +751,7 @@ static int masque_dial_endpoint(warp_masque *m, const char *host, EVP_PKEY *pkey
     }
     if (tls_handshake(m, MASQUE_CONNECT_TIMEOUT_MS, err, errlen) < 0) goto fail;
 
-    X509 *got = SSL_get_peer_certificate(m->ssl);
-    if (!got) {
-        set_err(err, errlen, "endpoint sent no certificate");
-        goto fail;
-    }
-    EVP_PKEY *got_key = X509_get0_pubkey(got);
-    int match = got_key && EVP_PKEY_cmp(got_key, peer_key) == 1;
-    if (getenv("WARP_DEBUG")) {
-        char got_b64[256] = {0}, exp_b64[256] = {0};
-        uint8_t *p = NULL;
-        int n = got_key ? i2d_PUBKEY(got_key, &p) : -1;
-        if (n > 0 && base64_encode(p, (size_t)n, got_b64, sizeof(got_b64)) == 0)
-            got_b64[0] = 0;
-        if (p) OPENSSL_free(p);
-        p = NULL;
-        n = i2d_PUBKEY(peer_key, &p);
-        if (n > 0 && base64_encode(p, (size_t)n, exp_b64, sizeof(exp_b64)) == 0)
-            exp_b64[0] = 0;
-        if (p) OPENSSL_free(p);
-        fprintf(stderr, "[masque] pin check: match=%d selfcmp=%d\n[masque] got spki=%s\n[masque] exp spki=%s\n",
-                match, got_key ? EVP_PKEY_cmp(got_key, got_key) : -99, got_b64, exp_b64);
-    }
-    X509_free(got);
-    if (!match) {
-        set_err(err, errlen, "endpoint public key mismatch");
-        goto fail;
-    }
+    if (masque_check_pin(m->ssl, peer_key, err, errlen) < 0) goto fail;
 
     m->h2 = warp_h2_new(masque_h2_on_data, m);
     if (!m->h2) {
@@ -750,8 +805,13 @@ fail:
     return -1;
 }
 
-warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size_t errlen) {
+warp_masque *warp_masque_connect_ex(const warp_masque_identity *id, int transport,
+                                     char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
+    if (transport != WARP_MASQUE_TRANSPORT_H2 && transport != WARP_MASQUE_TRANSPORT_H3) {
+        set_err(err, errlen, "unsupported MASQUE transport %d", transport);
+        return NULL;
+    }
     if (!id || !id->private_key_b64[0] || !id->endpoint_pubkey_pem[0]) {
         set_err(err, errlen, "missing MASQUE identity (private key / endpoint public key)");
         return NULL;
@@ -762,6 +822,7 @@ warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size
         return NULL;
     }
     m->fd = -1;
+    m->transport = transport;
 
     EVP_PKEY *pkey = parse_private_b64(id->private_key_b64);
     if (!pkey) {
@@ -784,18 +845,29 @@ warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size
         return NULL;
     }
 
-    const char *hosts[3];
+    const char *hosts[4];
     int nhosts = 0;
-    hosts[nhosts++] = MASQUE_DEFAULT_H2_V4;
-    if (id->endpoint_v4[0] && strcmp(id->endpoint_v4, MASQUE_DEFAULT_H2_V4) != 0)
-        hosts[nhosts++] = id->endpoint_v4;
-    if (id->endpoint_v6[0]) hosts[nhosts++] = id->endpoint_v6;
+    if (transport == WARP_MASQUE_TRANSPORT_H3) {
+        /* HTTP/3 uses the API-provided MASQUE endpoint (UDP 443); fall back to
+         * the well-known HTTP/2 endpoint if the registration had none. */
+        if (id->endpoint_v4[0]) hosts[nhosts++] = id->endpoint_v4;
+        if (id->endpoint_v6[0]) hosts[nhosts++] = id->endpoint_v6;
+        if (nhosts == 0) hosts[nhosts++] = MASQUE_DEFAULT_H2_V4;
+    } else {
+        hosts[nhosts++] = MASQUE_DEFAULT_H2_V4;
+        if (id->endpoint_v4[0] && strcmp(id->endpoint_v4, MASQUE_DEFAULT_H2_V4) != 0)
+            hosts[nhosts++] = id->endpoint_v4;
+        if (id->endpoint_v6[0]) hosts[nhosts++] = id->endpoint_v6;
+    }
 
     char last_err[512] = {0};
     int ok = 0;
     for (int i = 0; i < nhosts; i++) {
         char e[256] = {0};
-        if (masque_dial_endpoint(m, hosts[i], pkey, peer_key, cert, e, sizeof(e)) == 0) {
+        int rc = transport == WARP_MASQUE_TRANSPORT_H3
+                     ? masque_dial_h3(m, hosts[i], pkey, peer_key, cert, e, sizeof(e))
+                     : masque_dial_endpoint(m, hosts[i], pkey, peer_key, cert, e, sizeof(e));
+        if (rc == 0) {
             snprintf(m->endpoint, sizeof(m->endpoint), "%s:%d", hosts[i], MASQUE_PORT);
             ok = 1;
             break;
@@ -814,21 +886,70 @@ warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size
         free(m);
         return NULL;
     }
+    m->ready = 1;
     return m;
+}
+
+warp_masque *warp_masque_connect(const warp_masque_identity *id, char *err, size_t errlen) {
+    return warp_masque_connect_ex(id, WARP_MASQUE_TRANSPORT_H2, err, errlen);
 }
 
 void warp_masque_close(warp_masque *m) {
     if (!m) return;
-    masque_reset_io(m);
+    if (m->transport == WARP_MASQUE_TRANSPORT_H3) {
+        if (m->h3) {
+            warp_h3_close(m->h3);
+            m->h3 = NULL;
+        }
+    } else {
+        masque_reset_io(m);
+    }
     free(m->rx);
     free(m);
 }
 
-int warp_masque_fd(const warp_masque *m) { return m ? m->fd : -1; }
+int warp_masque_fd(const warp_masque *m) {
+    if (!m) return -1;
+    if (m->transport == WARP_MASQUE_TRANSPORT_H3) return warp_h3_fd(m->h3);
+    return m->fd;
+}
+
+int warp_masque_transport(const warp_masque *m) {
+    return m ? m->transport : -1;
+}
+
+int warp_masque_next_timer_ms(const warp_masque *m) {
+    if (!m || m->transport != WARP_MASQUE_TRANSPORT_H3 || !m->h3) return -1;
+    return warp_h3_next_timer_ms(m->h3);
+}
+
+int warp_masque_tick(warp_masque *m, char *err, size_t errlen) {
+    if (!m) {
+        set_err(err, errlen, "MASQUE tunnel not ready");
+        return -1;
+    }
+    if (m->transport != WARP_MASQUE_TRANSPORT_H3) return 0;
+    if (!m->h3) {
+        set_err(err, errlen, "HTTP/3 tunnel not ready");
+        return -1;
+    }
+    return warp_h3_tick(m->h3, err, errlen);
+}
 
 int warp_masque_read(warp_masque *m, int (*on_packet)(void *, const uint8_t *, size_t),
                       void *ctx, char *err, size_t errlen) {
-    if (!m || !m->ssl) {
+    if (!m) {
+        set_err(err, errlen, "MASQUE tunnel not ready");
+        return -1;
+    }
+    if (m->transport == WARP_MASQUE_TRANSPORT_H3) {
+        if (!m->h3) {
+            set_err(err, errlen, "HTTP/3 tunnel not ready");
+            return -1;
+        }
+        return warp_h3_read(m->h3, on_packet, ctx, err, errlen);
+    }
+    if (!m->ssl) {
         set_err(err, errlen, "MASQUE tunnel not ready");
         return -1;
     }
@@ -858,6 +979,13 @@ int warp_masque_read(warp_masque *m, int (*on_packet)(void *, const uint8_t *, s
 
 int warp_masque_send_packet(warp_masque *m, const uint8_t *pkt, size_t len, char *err,
                              size_t errlen) {
+    if (m && m->transport == WARP_MASQUE_TRANSPORT_H3) {
+        if (!m->h3) {
+            set_err(err, errlen, "HTTP/3 tunnel not ready");
+            return -1;
+        }
+        return warp_h3_send_packet(m->h3, pkt, len, err, errlen);
+    }
     if (!m || !m->ssl || !m->h2 || warp_h2_stream_id(m->h2) <= 0) {
         set_err(err, errlen, "MASQUE tunnel not ready");
         return -1;
