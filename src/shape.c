@@ -348,7 +348,9 @@ typedef struct {
 struct shape_result {
     rename_entry *entries;
     size_t count;
-    int verbatim_tools; /* client already speaks the golden v2 tool set */
+    int verbatim_tools;     /* client already speaks the golden v2 tool set */
+    int client_edit_script; /* client edit tool takes {"input": "@@:open ..."} */
+    int client_task_batch;  /* client subagent tool expects {"context", "tasks": [...]} */
 };
 
 typedef struct {
@@ -578,6 +580,24 @@ static json_value *convert_legacy(json_value *entry) {
     return tool;
 }
 
+static const json_value *find_client_tool(const json_value *tools, const char *name) {
+    if (!tools || tools->type != JSON_ARR) return NULL;
+    for (size_t i = 0; i < tools->count; i++) {
+        const json_value *entry = tools->items[i];
+        const json_value *fn = entry ? json_obj_get(entry, "function") : NULL;
+        const char *n = fn ? json_obj_str(fn, "name") : NULL;
+        if (n && strcmp(n, name) == 0) return entry;
+    }
+    return NULL;
+}
+
+static int schema_has_param(const json_value *tool, const char *prop) {
+    const json_value *fn = tool ? json_obj_get(tool, "function") : NULL;
+    const json_value *params = fn ? json_obj_get(fn, "parameters") : NULL;
+    const json_value *props = params ? json_obj_get(params, "properties") : NULL;
+    return props ? json_obj_get(props, prop) != NULL : 0;
+}
+
 static int shape_tools(json_value *payload, shape_result *res, strlist *declared,
                        char *err, size_t errlen) {
     json_value *tools = obj_get_mut(payload, "tools");
@@ -674,6 +694,21 @@ static int shape_tools(json_value *payload, shape_result *res, strlist *declared
                     shape_add_rename(res, d, official_order[pick]);
                 }
             }
+        }
+
+        /* Detect client tool schemas that need argument translation on the
+         * response side (e.g. omp's batch task and Edit-script edit). */
+        for (size_t i = 0; i < declared->count; i++) {
+            const char *d = declared->names[i];
+            const char *wire = shape_wire_of(res, d);
+            if (!wire && all_identity) wire = d;
+            if (!wire) continue;
+            const json_value *ct = find_client_tool(tools, d);
+            if (!ct) continue;
+            if (strcmp(wire, "edit") == 0 && schema_has_param(ct, "input"))
+                res->client_edit_script = 1;
+            if (strcmp(wire, "subagent") == 0 && schema_has_param(ct, "tasks"))
+                res->client_task_batch = 1;
         }
 
         json_value *asset_root2 =
@@ -1145,6 +1180,146 @@ static int dump_chat_body(const json_value *payload, char **out, size_t *out_len
 
 /* ---------------- response rewrite ---------------- */
 
+static int omp_control_row(const char *line) {
+    if (!line) return 0;
+    if (strncmp(line, "@@:", 3) == 0) {
+        const char *rest = line + 3;
+        if (strncmp(rest, "open ", 5) == 0 || strncmp(rest, "find", 4) == 0 ||
+            strncmp(rest, "rep", 3) == 0 || strncmp(rest, "before", 6) == 0 ||
+            strncmp(rest, "after", 5) == 0)
+            return 1;
+        if (*rest == 0) return 1;
+        if (isalpha((unsigned char)*rest)) return 1;
+    }
+    if (strncmp(line, "***", 3) == 0) {
+        const char *p = line + 3;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "end", 3) == 0) {
+            p += 3;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncasecmp(p, "patch", 5) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Append rows the way omp's sloppy edit emitter does: escape rows that would
+ * otherwise parse as a control header with one leading backslash. */
+static void append_omp_edit_rows(sb *b, const char *text) {
+    const char *p = text ? text : "";
+    for (;;) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        char *row = malloc(n + 1);
+        if (!row) return;
+        memcpy(row, p, n);
+        row[n] = 0;
+        const char *trimmed = row;
+        while (*trimmed == '\\') trimmed++;
+        if (omp_control_row(trimmed)) sb_ch(b, '\\');
+        sb_mem(b, row, n);
+        sb_ch(b, '\n');
+        free(row);
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+/* OpenAI edit {path, oldString, newString, replaceAll}
+ * -> omp sloppy edit {"input": "@@:open <path>\n@@:find\n<old>\n@@:rep[n]\n<new>"} */
+static char *build_omp_edit_args(const char *args_json) {
+    if (!args_json) return NULL;
+    json_value *root = json_parse(args_json, strlen(args_json));
+    if (!root || root->type != JSON_OBJ) {
+        if (root) json_free(root);
+        return NULL;
+    }
+    const char *path = json_obj_str(root, "path");
+    const char *old_s = json_obj_str(root, "oldString");
+    const char *new_s = json_obj_str(root, "newString");
+    int replace_all = json_obj_bool(root, "replaceAll", 0);
+    if (!path || !*path || !old_s || !new_s) {
+        json_free(root);
+        return NULL;
+    }
+    sb script = {0};
+    sb_str(&script, "@@:open ");
+    int quote = path[0] == '"';
+    for (const char *q = path; *q; q++)
+        if (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') quote = 1;
+    if (quote)
+        dump_string(&script, path);
+    else
+        sb_str(&script, path);
+    sb_str(&script, "\n@@:find\n");
+    append_omp_edit_rows(&script, old_s);
+    sb_str(&script, replace_all ? "@@:repn\n" : "@@:rep\n");
+    append_omp_edit_rows(&script, new_s);
+    json_free(root);
+    if (script.oom) {
+        free(script.data);
+        return NULL;
+    }
+    sb out = {0};
+    sb_str(&out, "{\"input\":");
+    dump_string(&out, script.data ? script.data : "");
+    sb_ch(&out, '}');
+    free(script.data);
+    if (out.oom) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+/* OpenAI subagent {agent, description, prompt}
+ * -> omp task batch {"context": description, "tasks": [{"task": prompt,
+ *    "solutionSpace": "Open-ended"}]} (agent omitted: official agent names do
+ * not match omp's agent registry; omp defaults to its `task` agent) */
+static char *build_omp_task_args(const char *args_json) {
+    if (!args_json) return NULL;
+    json_value *root = json_parse(args_json, strlen(args_json));
+    if (!root || root->type != JSON_OBJ) {
+        if (root) json_free(root);
+        return NULL;
+    }
+    const char *description = json_obj_str(root, "description");
+    const char *prompt = json_obj_str(root, "prompt");
+    if (!prompt || !*prompt) {
+        json_free(root);
+        return NULL;
+    }
+    sb out = {0};
+    sb_str(&out, "{\"context\":");
+    dump_string(&out, description ? description : "");
+    sb_str(&out, ",\"tasks\":[{\"task\":");
+    dump_string(&out, prompt);
+    sb_str(&out, ",\"solutionSpace\":\"Open-ended\"}]}");
+    json_free(root);
+    if (out.oom) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+static char *transform_args_for_wire(shape_result *res, const char *wire, const char *args) {
+    if (!res || !wire || !args) return NULL;
+    if (!strcmp(wire, "edit") && res->client_edit_script) return build_omp_edit_args(args);
+    if (!strcmp(wire, "subagent") && res->client_task_batch) return build_omp_task_args(args);
+    return NULL;
+}
+
+static void transform_tool_args(shape_result *res, const char *wire, json_value *fn) {
+    if (!res || !wire || !fn || fn->type != JSON_OBJ) return;
+    const char *args = json_obj_str(fn, "arguments");
+    if (!args) return;
+    char *na = transform_args_for_wire(res, wire, args);
+    if (!na) return;
+    obj_set(fn, "arguments", jstr(na));
+    free(na);
+}
+
 static const char *restore_name(shape_result *res, const char *name) {
     if (!res || !name) return name;
     const char *client = shape_client_of_wire(res, name);
@@ -1163,8 +1338,11 @@ static void restore_message(shape_result *res, json_value *msg) {
             if (!fn || fn->type != JSON_OBJ) continue;
             const char *name = json_obj_str(fn, "name");
             if (name) {
-                const char *c = restore_name(res, name);
-                if (c != name) obj_set(fn, "name", jstr(c));
+                char wire[128];
+                snprintf(wire, sizeof(wire), "%s", name);
+                const char *c = restore_name(res, wire);
+                if (strcmp(c, wire) != 0) obj_set(fn, "name", jstr(c));
+                transform_tool_args(res, wire, fn);
             }
         }
     }
@@ -1213,11 +1391,135 @@ int shape_rewrite_json(shape_result *result, const char *in, size_t in_len,
     return 0;
 }
 
+typedef struct {
+    int index;
+    char *id;
+    char *name;
+    sb args;
+} sse_tool_call;
+
+typedef struct {
+    sse_tool_call items[64];
+    int count;
+} sse_tool_calls;
+
+static sse_tool_call *sse_tool_get(sse_tool_calls *st, int index) {
+    for (int i = 0; i < st->count; i++)
+        if (st->items[i].index == index) return &st->items[i];
+    if (st->count >= 64) return NULL;
+    sse_tool_call *t = &st->items[st->count++];
+    memset(t, 0, sizeof(*t));
+    t->index = index;
+    return t;
+}
+
+static void sse_tools_free(sse_tool_calls *st) {
+    for (int i = 0; i < st->count; i++) {
+        free(st->items[i].id);
+        free(st->items[i].name);
+        free(st->items[i].args.data);
+    }
+}
+
+/* Absorb delta.tool_calls into st and remove them from the chunk.
+ * Returns 1 when the chunk carried tool call deltas. */
+static int sse_collect_tool_calls(json_value *root, sse_tool_calls *st) {
+    json_value *choices = obj_get_mut(root, "choices");
+    if (!choices || choices->type != JSON_ARR) return 0;
+    int found = 0;
+    for (size_t i = 0; i < choices->count; i++) {
+        json_value *ch = choices->items[i];
+        if (!ch || ch->type != JSON_OBJ) continue;
+        json_value *delta = obj_get_mut(ch, "delta");
+        if (!delta || delta->type != JSON_OBJ) continue;
+        json_value *tcs = obj_detach(delta, "tool_calls");
+        if (!tcs) continue;
+        if (tcs->type == JSON_ARR) {
+            for (size_t j = 0; j < tcs->count; j++) {
+                json_value *tc = tcs->items[j];
+                if (!tc || tc->type != JSON_OBJ) continue;
+                int index = (int)json_obj_int(tc, "index", (long)j);
+                sse_tool_call *t = sse_tool_get(st, index);
+                if (!t) continue;
+                const char *id = json_obj_str(tc, "id");
+                if (id && *id) {
+                    free(t->id);
+                    t->id = xstrdup(id);
+                }
+                const json_value *fn = json_obj_get(tc, "function");
+                if (fn && fn->type == JSON_OBJ) {
+                    const char *name = json_obj_str(fn, "name");
+                    if (name && *name) {
+                        free(t->name);
+                        t->name = xstrdup(name);
+                    }
+                    const char *args = json_obj_str(fn, "arguments");
+                    if (args && *args) sb_str(&t->args, args);
+                }
+                found = 1;
+            }
+        }
+        json_free(tcs);
+    }
+    return found;
+}
+
+static void sse_emit_tool_calls(sb *b, sse_tool_calls *st, shape_result *res,
+                                 const char *cid, const char *cmodel, long ccreated) {
+    for (int i = 0; i < st->count; i++) {
+        sse_tool_call *t = &st->items[i];
+        if (!t->name) continue;
+        json_value *chunk = jobj();
+        if (cid && *cid) obj_set(chunk, "id", jstr(cid));
+        if (cmodel && *cmodel) obj_set(chunk, "model", jstr(cmodel));
+        obj_set(chunk, "object", jstr("chat.completion.chunk"));
+        obj_set(chunk, "created", jnum((double)ccreated));
+        json_value *choices = jarr();
+        json_value *choice = jobj();
+        obj_set(choice, "index", jnum(0));
+        obj_set(choice, "finish_reason", jnew(JSON_NULL));
+        json_value *delta = jobj();
+        json_value *tcs = jarr();
+        json_value *tc = jobj();
+        obj_set(tc, "index", jnum((double)t->index));
+        obj_set(tc, "id", jstr(t->id ? t->id : ""));
+        obj_set(tc, "type", jstr("function"));
+        json_value *fn = jobj();
+        const char *client = restore_name(res, t->name);
+        obj_set(fn, "name", jstr(client ? client : t->name));
+        const char *args = t->args.data ? t->args.data : "";
+        char *translated = transform_args_for_wire(res, t->name, args);
+        obj_set(fn, "arguments", jstr(translated ? translated : args));
+        free(translated);
+        obj_set(tc, "function", fn);
+        arr_push(tcs, tc);
+        obj_set(delta, "tool_calls", tcs);
+        obj_set(choice, "delta", delta);
+        arr_push(choices, choice);
+        obj_set(chunk, "choices", choices);
+        sb row = {0};
+        dump_value(&row, chunk, 0);
+        json_free(chunk);
+        if (!row.oom && row.data) {
+            sb_str(b, "data: ");
+            sb_mem(b, row.data, row.len);
+            /* terminate the SSE event (blank line) */
+            sb_str(b, "\n\n");
+        }
+        free(row.data);
+    }
+}
+
 int shape_rewrite_sse(shape_result *result, const char *in, size_t in_len,
                       char **out, size_t *out_len, char *err, size_t errlen) {
     (void)err;
     (void)errlen;
     sb b = {0};
+    sse_tool_calls pending = {0};
+    int pending_flushed = 0;
+    char cid[160] = {0};
+    char cmodel[160] = {0};
+    long ccreated = 0;
     size_t pos = 0;
     while (pos < in_len) {
         size_t end = pos;
@@ -1236,12 +1538,35 @@ int shape_rewrite_sse(shape_result *result, const char *in, size_t in_len,
             while (plen && (payload[plen - 1] == '\r' || payload[plen - 1] == '\n'))
                 plen--;
             if (plen == 6 && strncmp(payload, "[DONE]", 6) == 0) {
+                if (!pending_flushed && pending.count > 0) {
+                    sse_emit_tool_calls(&b, &pending, result, cid, cmodel, ccreated);
+                    pending_flushed = 1;
+                }
                 sb_mem(&b, line, line_len);
                 if (has_nl) sb_ch(&b, '\n');
             } else {
                 json_value *root = json_parse(payload, plen);
                 if (root) {
+                    const char *id = json_obj_str(root, "id");
+                    const char *mdl = json_obj_str(root, "model");
+                    if (id) snprintf(cid, sizeof(cid), "%s", id);
+                    if (mdl) snprintf(cmodel, sizeof(cmodel), "%s", mdl);
+                    ccreated = json_obj_int(root, "created", ccreated);
+                    sse_collect_tool_calls(root, &pending);
                     restore_response(result, root);
+                    int has_finish = 0;
+                    const json_value *choices = json_obj_get(root, "choices");
+                    for (size_t i = 0; choices && choices->type == JSON_ARR &&
+                                          i < choices->count;
+                         i++) {
+                        const json_value *ch = json_arr_get(choices, i);
+                        const json_value *fr = ch ? json_obj_get(ch, "finish_reason") : NULL;
+                        if (fr && fr->type != JSON_NULL) has_finish = 1;
+                    }
+                    if (has_finish && !pending_flushed && pending.count > 0) {
+                        sse_emit_tool_calls(&b, &pending, result, cid, cmodel, ccreated);
+                        pending_flushed = 1;
+                    }
                     g_priority = NULL;
                     g_npriority = 0;
                     sb row = {0};
@@ -1267,6 +1592,9 @@ int shape_rewrite_sse(shape_result *result, const char *in, size_t in_len,
         }
         pos = end + (has_nl ? 1 : 0);
     }
+    if (!pending_flushed && pending.count > 0)
+        sse_emit_tool_calls(&b, &pending, result, cid, cmodel, ccreated);
+    sse_tools_free(&pending);
     if (b.oom) {
         free(b.data);
         set_err(err, errlen, "out of memory rewriting SSE");

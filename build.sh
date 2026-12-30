@@ -39,7 +39,14 @@ print(cstr('assets/opencode_prompt_v2.txt') + ';')
 print('const char warp_asset_tools_json[] =')
 print(cstr('assets/opencode_tools.json') + ';')
 PY
-CFLAGS="-O2 -g -Wall -Wextra -std=gnu11 -D_GNU_SOURCE -I$BSL/include -Isrc"
+TARGET="${1:-warp-c}"
+SANITIZE="${SANITIZE:-}"
+if [ "${2:-}" = "sanitize" ]; then SANITIZE=1; fi
+SAN_FLAGS=""
+if [ -n "$SANITIZE" ] && [ "$SANITIZE" != "0" ]; then
+  SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+fi
+CFLAGS="-O2 -g -Wall -Wextra -std=gnu11 -D_GNU_SOURCE -I$BSL/include -Isrc $SAN_FLAGS"
 
 build_obj() {
   local src="$1" obj="$2"
@@ -58,7 +65,8 @@ link_bin() {
     *android*) pthread_lib="" ;;
   esac
   # shellcheck disable=SC2086 # pthread_lib intentionally unquoted (may be empty)
-  "$CXX" -O2 "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" -lnghttp2 $pthread_lib -lm -o "$out"
+  # shellcheck disable=SC2086 # SAN_FLAGS intentionally unquoted (may be empty)
+  "$CXX" -O2 $SAN_FLAGS "$@" "$BSL/lib/libssl.a" "$BSL/lib/libcrypto.a" -lnghttp2 $pthread_lib -lm -o "$out"
 }
 
 CORE_SRCS="src/util.c src/blake2s.c src/json.c src/resolve.c src/tls_http.c src/wg.c src/reg.c src/masque.c src/tcp.c src/warp_exit.c src/pool.c src/socks5.c src/admin.c src/shape.c src/anthropic.c src/api.c"
@@ -69,8 +77,6 @@ for s in $CORE_SRCS; do
   build_obj "$s" "$o"
   CORE_OBJS="$CORE_OBJS $o"
 done
-
-TARGET="${1:-warp-c}"
 
 if [ "$TARGET" = "test_dns" ]; then
   build_obj test/test_dns.c build/test_dns.o

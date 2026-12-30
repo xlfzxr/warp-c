@@ -24,6 +24,11 @@ int warp_api_call_with_failover(warp_pool *pool, api_upstream_fn upstream,
                                  int *out_status, char **out_body, size_t *out_len,
                                  shape_result **out_result, char *err, size_t errlen);
 
+/* Classifies whether an upstream status/body is a session-class rejection
+ * (403, or 429 that is neither "overloaded" nor FreeUsageLimitError).
+Exposed for tests. */
+int warp_api_session_class_rejection(int status, const char *body, size_t len);
+
 api_server *api_start(warp_pool *pool, int port, volatile sig_atomic_t *stop, char *err,
                       size_t errlen);
 void api_stop(api_server *server);

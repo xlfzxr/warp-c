@@ -461,12 +461,27 @@ static int body_is_overloaded(const char *body, size_t len) {
     return 0;
 }
 
-/* 403 (any) or 429 that is not transient overload = the session id itself
- * is spent/flagged (9router classifyRejection). */
+static int body_is_free_usage_limit(const char *body, size_t len) {
+    return body && len >= sizeof("FreeUsageLimitError") - 1 &&
+           memmem(body, len, "FreeUsageLimitError", sizeof("FreeUsageLimitError") - 1) != NULL;
+}
+
+/* 403 (any) or 429 that is neither transient overload nor the anonymous
+ * FreeUsageLimitError quota refusal = the session id itself is spent/flagged
+ * (9router classifyRejection).
+ * A FreeUsageLimitError is a quota answer, not a
+ * session rejection: forgetting the stable session there would mint a fresh
+ * session on every 429, exactly the "brute-force new session" pattern that
+ * burns through the free tier. */
 static int session_class_rejection(int status, const char *body, size_t len) {
     if (status == 403) return 1;
-    if (status == 429) return !body_is_overloaded(body, len);
+    if (status == 429)
+        return !body_is_overloaded(body, len) && !body_is_free_usage_limit(body, len);
     return 0;
+}
+
+int warp_api_session_class_rejection(int status, const char *body, size_t len) {
+    return session_class_rejection(status, body, len);
 }
 
 /* x-opencode-project in v2 is a stable 32-hex id per client instance. */
@@ -481,11 +496,6 @@ static void make_project(char out[33]) {
     }
     memcpy(out, cached, 33);
     pthread_mutex_unlock(&mu);
-}
-
-static int body_is_free_usage_limit(const char *body, size_t len) {
-    return body && len >= sizeof("FreeUsageLimitError") - 1 &&
-           memmem(body, len, "FreeUsageLimitError", sizeof("FreeUsageLimitError") - 1) != NULL;
 }
 
 static int try_once(warp_pool *pool, const char *body, size_t body_len, const char *headers,

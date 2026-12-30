@@ -231,6 +231,26 @@ int main(void) {
     if (jo2) json_free(jo2);
     CHECK(json_obj_set_str(NULL, "a", "b") == -1, "json/obj_set_str-null");
 
+    /* 10. session-class rejection: FreeUsageLimitError must keep the stable
+     * session (no fresh session minting on 429 quota answers). */
+    const char *fl =
+        "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached\"}}";
+    const char *over = "{\"error\":{\"message\":\"server overloaded, try later\"}}";
+    const char *other429 = "{\"error\":{\"message\":\"rate limit exceeded\"}}";
+    const char *ft = "{\"type\":\"error\",\"error\":{\"type\":\"FreeTierError\"}}";
+    CHECK(warp_api_session_class_rejection(429, fl, strlen(fl)) == 0,
+          "session/429-free-limit-keeps-session");
+    CHECK(warp_api_session_class_rejection(429, over, strlen(over)) == 0,
+          "session/429-overloaded-keeps-session");
+    CHECK(warp_api_session_class_rejection(429, other429, strlen(other429)) == 1,
+          "session/429-other-is-session-reject");
+    CHECK(warp_api_session_class_rejection(429, "", 0) == 1, "session/429-empty-body-reject");
+    CHECK(warp_api_session_class_rejection(403, ft, strlen(ft)) == 1,
+          "session/403-is-session-reject");
+    CHECK(warp_api_session_class_rejection(500, "err", 3) == 0, "session/500-keeps-session");
+    CHECK(warp_api_session_class_rejection(401, "err", 3) == 0, "session/401-keeps-session");
+    CHECK(warp_api_session_class_rejection(200, "", 0) == 0, "session/200-keeps-session");
+
     if (failures == 0) {
         printf("FAILOVER TEST OK\n");
         return 0;

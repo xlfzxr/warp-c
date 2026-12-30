@@ -60,6 +60,32 @@ static int history_has_tool_msg(const json_value *root, const char *id) {
     return 0;
 }
 
+static char *sse_tool_args_for(const char *sse, const char *want_name) {
+    const char *p = sse;
+    while ((p = strstr(p, "data: ")) != NULL) {
+        const char *line_end = strchr(p, '\n');
+        size_t n = line_end ? (size_t)(line_end - (p + 6)) : strlen(p + 6);
+        json_value *j = json_parse(p + 6, n);
+        p = line_end ? line_end + 1 : p + strlen(p);
+        if (!j) continue;
+        const json_value *choices = json_obj_get(j, "choices");
+        const json_value *ch = json_arr_get(choices, 0);
+        const json_value *delta = ch ? json_obj_get(ch, "delta") : NULL;
+        const json_value *tcs = delta ? json_obj_get(delta, "tool_calls") : NULL;
+        const json_value *tc = json_arr_get(tcs, 0);
+        const json_value *fn = tc ? json_obj_get(tc, "function") : NULL;
+        const char *name = fn ? json_obj_str(fn, "name") : NULL;
+        const char *args = fn ? json_obj_str(fn, "arguments") : NULL;
+        if (name && args && strcmp(name, want_name) == 0) {
+            char *copy = strdup(args);
+            json_free(j);
+            return copy;
+        }
+        json_free(j);
+    }
+    return NULL;
+}
+
 static int run_shape(const char *body, char **shaped, size_t *shaped_len,
                       shape_result **res, char *err, size_t errlen) {
     json_value *payload = json_parse(body, strlen(body));
@@ -210,6 +236,124 @@ int main(void) {
     root = shaped ? json_parse(shaped, shaped_len) : NULL;
     CHECK(root && tools_are_golden(root), "shape/no-tools-golden-12-tools");
     if (root) json_free(root);
+    if (res) shape_result_free(res);
+    free(shaped);
+
+    /* 6. omp-style client schema: translate edit args to @@ script and
+     * subagent args to batch task in SSE, plus JSON response path */
+    const char *omp_schema_body =
+        "{\"model\":\"big-pickle\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":["
+        "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"task\",\"description\":\"Task\",\"parameters\":{\"type\":\"object\",\"properties\":{\"context\":{\"type\":\"string\"},\"tasks\":{\"type\":\"array\"}},\"required\":[\"context\",\"tasks\"]}}}]}";
+    CHECK(run_shape(omp_schema_body, &shaped, &shaped_len, &res, err, sizeof(err)) == 0,
+          "translate/request-ok");
+
+    {
+        const char *sse_edit =
+            "data: {\"id\":\"cmpl_1\",\"model\":\"big-pickle\",\"object\":\"chat.completion.chunk\",\"created\":123,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"/tmp/x.txt\\\",\\\"oldString\\\":\\\"hello\\\"\"}}]},\"finish_reason\":null}]}\n"
+            "\n"
+            "data: {\"id\":\"cmpl_1\",\"model\":\"big-pickle\",\"object\":\"chat.completion.chunk\",\"created\":123,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\",\\\"newString\\\":\\\"world\\\",\\\"replaceAll\\\":false}\"}}]},\"finish_reason\":null}]}\n"
+            "\n"
+            "data: {\"id\":\"cmpl_1\",\"model\":\"big-pickle\",\"object\":\"chat.completion.chunk\",\"created\":123,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n"
+            "\n"
+            "data: [DONE]\n";
+        char *rw = NULL;
+        size_t rw_len = 0;
+        CHECK(shape_rewrite_sse(res, sse_edit, strlen(sse_edit), &rw, &rw_len, err,
+                                 sizeof(err)) == 0,
+              "translate/edit-sse-ok");
+        char *args = rw ? sse_tool_args_for(rw, "edit") : NULL;
+        json_value *aj = args ? json_parse(args, strlen(args)) : NULL;
+        const char *script = aj ? json_obj_str(aj, "input") : NULL;
+        CHECK(script &&
+                  strstr(script,
+                         "@@:open /tmp/x.txt\n@@:find\nhello\n@@:rep\nworld") != NULL,
+              "translate/edit-script");
+        if (aj) json_free(aj);
+        free(args);
+        free(rw);
+
+        const char *sse_task =
+            "data: {\"id\":\"cmpl_2\",\"model\":\"big-pickle\",\"object\":\"chat.completion.chunk\",\"created\":124,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"agent\\\":\\\"explore\\\",\\\"description\\\":\\\"desc\\\",\\\"prompt\\\":\\\"do it\\\"}\"}}]},\"finish_reason\":null}]}\n"
+            "\n"
+            "data: {\"id\":\"cmpl_2\",\"model\":\"big-pickle\",\"object\":\"chat.completion.chunk\",\"created\":124,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n"
+            "\n"
+            "data: [DONE]\n";
+        rw = NULL;
+        rw_len = 0;
+        CHECK(shape_rewrite_sse(res, sse_task, strlen(sse_task), &rw, &rw_len, err,
+                                 sizeof(err)) == 0,
+              "translate/task-sse-ok");
+        args = rw ? sse_tool_args_for(rw, "task") : NULL;
+        json_value *tj = args ? json_parse(args, strlen(args)) : NULL;
+        const json_value *tasks = tj ? json_obj_get(tj, "tasks") : NULL;
+        const json_value *t0 = json_arr_get(tasks, 0);
+        CHECK(tj && !strcmp(json_obj_str(tj, "context"), "desc") && tasks &&
+                  tasks->count == 1 && t0 &&
+                  !strcmp(json_obj_str(t0, "task"), "do it") &&
+                  !strcmp(json_obj_str(t0, "solutionSpace"), "Open-ended") &&
+                  json_obj_get(t0, "agent") == NULL,
+              "translate/task-batch-args");
+        if (tj) json_free(tj);
+        free(args);
+        free(rw);
+
+        /* JSON (non-SSE) response path: replaceAll -> @@:repn and header
+         * escaping in body rows */
+        const char *json_resp =
+            "{\"id\":\"cmpl_3\",\"model\":\"big-pickle\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_3\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"/tmp/x.txt\\\",\\\"oldString\\\":\\\"line1\\\\n@@:open decoy\\\\nline3\\\",\\\"newString\\\":\\\"new1\\\\n@@:find\\\\nnew3\\\",\\\"replaceAll\\\":true}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}";
+        char *rwj = NULL;
+        size_t rwj_len = 0;
+        CHECK(shape_rewrite_json(res, json_resp, strlen(json_resp), &rwj, &rwj_len, err,
+                                  sizeof(err)) == 0,
+              "translate/json-ok");
+        json_value *rj = rwj ? json_parse(rwj, rwj_len) : NULL;
+        const json_value *rch = rj ? json_arr_get(json_obj_get(rj, "choices"), 0) : NULL;
+        const json_value *rmsg = rch ? json_obj_get(rch, "message") : NULL;
+        const json_value *rcalls = rmsg ? json_obj_get(rmsg, "tool_calls") : NULL;
+        const json_value *rc0 = json_arr_get(rcalls, 0);
+        const json_value *rfn = rc0 ? json_obj_get(rc0, "function") : NULL;
+        const char *rargs = rfn ? json_obj_str(rfn, "arguments") : NULL;
+        json_value *raj = rargs ? json_parse(rargs, strlen(rargs)) : NULL;
+        const char *rscript = raj ? json_obj_str(raj, "input") : NULL;
+        const char *expect =
+            "@@:open /tmp/x.txt\n@@:find\nline1\n\\@@:open decoy\nline3\n"
+            "@@:repn\nnew1\n\\@@:find\nnew3\n";
+        CHECK(rscript && strcmp(rscript, expect) == 0, "translate/json-edit-script");
+        if (raj) json_free(raj);
+        if (rj) json_free(rj);
+        free(rwj);
+    }
+    if (res) shape_result_free(res);
+    free(shaped);
+    shaped = NULL;
+    res = NULL;
+
+    /* 7. official edit schema (path/oldString/newString): no translation */
+    const char *off_edit_body =
+        "{\"model\":\"big-pickle\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":["
+        "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldString\":{\"type\":\"string\"},\"newString\":{\"type\":\"string\"}}}}}]}";
+    CHECK(run_shape(off_edit_body, &shaped, &shaped_len, &res, err, sizeof(err)) == 0,
+          "no-translate/request-ok");
+    const char *json_off =
+        "{\"id\":\"cmpl_4\",\"model\":\"big-pickle\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_4\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"/a\\\",\\\"oldString\\\":\\\"x\\\",\\\"newString\\\":\\\"y\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}";
+    char *rwo = NULL;
+    size_t rwo_len = 0;
+    CHECK(shape_rewrite_json(res, json_off, strlen(json_off), &rwo, &rwo_len, err,
+                              sizeof(err)) == 0,
+          "no-translate/json-ok");
+    json_value *roj = rwo ? json_parse(rwo, rwo_len) : NULL;
+    const json_value *och = roj ? json_arr_get(json_obj_get(roj, "choices"), 0) : NULL;
+    const json_value *omsg = och ? json_obj_get(och, "message") : NULL;
+    const json_value *ocalls = omsg ? json_obj_get(omsg, "tool_calls") : NULL;
+    const json_value *oc0 = json_arr_get(ocalls, 0);
+    const json_value *ofn = oc0 ? json_obj_get(oc0, "function") : NULL;
+    const char *oargs = ofn ? json_obj_str(ofn, "arguments") : NULL;
+    CHECK(oargs && strstr(oargs, "\"input\"") == NULL &&
+              strstr(oargs, "\"oldString\":\"x\"") != NULL,
+          "no-translate/official-args-unchanged");
+    if (roj) json_free(roj);
+    free(rwo);
     if (res) shape_result_free(res);
     free(shaped);
 
